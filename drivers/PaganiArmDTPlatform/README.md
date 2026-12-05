@@ -17,7 +17,7 @@ All of them are off by default: without them the driver behaves as before.
 | `pagani-rtc=1` | The calendar comes from the PMK8550 RTC, read only over the SPMI observer. `setGMTTimeOfDay` changes an offset in memory. |
 | `pagani-rtc-offset=<seconds>` | With `pagani-rtc=1`: UTC minus the RTC's count, negative allowed. Measure it under Android: `date +%s` minus `/sys/class/rtc/rtc0/since_epoch`. Without it the first read starts at `/chosen/pagani-build-time`. |
 
-`PlatformHalt.h` and `PlatformRtc.h` hold the facts and the logic, and say where they come from. The power off and restart path needs BootProgress's `ramoops_log_restart` and `ramoops_log_power_off`; without them `pagani-halt` falls back on a plain PSCI reset.
+`PlatformHalt.h` and `PlatformRtc.h` hold the facts and the logic, and say where they come from. BootProgress handles shutdown when its log hooks are linked. The standalone Darwin 24 platform uses the boot device tree’s `/psci/method` for SYSTEM_OFF or SYSTEM_RESET. An unavailable conduit or a returning firmware call reports failure to XNU.
 
 ## Tests
 

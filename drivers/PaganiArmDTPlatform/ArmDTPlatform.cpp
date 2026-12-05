@@ -6,7 +6,7 @@
 // SoC address or vendor identity is compiled into this source; the default-off
 // calendar of the OnePlus 13T (pagani-rtc) keeps its addresses in PlatformRtc.h,
 // and its restart and power off (pagani-halt, PlatformHalt.h) go through
-// BootProgress.
+// BootProgress or the PSCI conduit supplied by the device tree.
 //
 // The DT must contain the nodes XNU's IODT platform path consumes:
 //   /chosen with a CHRP NVRAM proxy (nvram-bank-size, nvram-proxy-data)
@@ -42,7 +42,7 @@ volatile uint32_t armdt_platform_device_count = 0;
 
 // BootProgress's log and reset path. The defaults stand in on a kernel whose
 // BootProgress lacks them: nothing is logged, and haltRestart falls back on
-// the plain PSCI reset.
+// the requested PSCI power operation.
 extern "C" {
 void boot_progress_trace (const char *text);
 void ramoops_log_restart (const char *reason);
@@ -56,6 +56,8 @@ static_assert (unsigned (PHALT_TYPE_HALT) == kPEHaltCPU && unsigned (PHALT_TYPE_
                unsigned (PHALT_TYPE_UPS_HALT) == kPEUPSDelayHaltCPU &&
                unsigned (PHALT_TYPE_PANIC_RESTART) == kPEPanicRestartCPU, "PlatformHalt.h follows IOPlatformExpert.h");
 
+enum class PsciConduit { unavailable, smc, hvc };
+
 class ArmDTPlatform : public IODTPlatformExpert {
   OSDeclareDefaultStructors (ArmDTPlatform)
 public:
@@ -68,6 +70,7 @@ public:
   void setGMTTimeOfDay (long secs) override;
 private:
   unsigned haltMode;
+  PsciConduit haltConduit;
   bool hasNVRAMProxy (IOService *provider);
   bool createDeviceNubs (IOService *provider);
 };
@@ -140,14 +143,44 @@ bool ArmDTPlatform::createDeviceNubs (IOService *provider)
   return true;
 }
 
-__attribute__((noreturn)) static void platformStageReset (void)
+// Resolve the conduit at start. A shutdown or panic may run after registry access is unavailable.
+static PsciConduit platformHaltConduit (IOService *provider)
 {
-  // PSCI SYSTEM_RESET via the same SMC conduit as the entry reset probe.
-  register uint64_t x0 __asm__ ("x0") = 0x84000009;
+  auto conduit = PsciConduit::unavailable;
+  IORegistryEntry *psci = provider->childFromPath ("psci", gIODTPlane);
+  if (psci != nullptr) {
+    OSData *method = OSDynamicCast (OSData, psci->getProperty ("method"));
+    if (method != nullptr && method->getLength () == 4) {
+      if (method->isEqualTo ("smc", 4)) { conduit = PsciConduit::smc; }
+      if (method->isEqualTo ("hvc", 4)) { conduit = PsciConduit::hvc; }
+    }
+    psci->release ();
+  }
+  return conduit;
+}
+
+// PSCI 0.2+ SYSTEM_OFF and SYSTEM_RESET have no arguments and do not return on success.
+constexpr uint32_t psciSystemOff = 0x84000008u;
+constexpr uint32_t psciSystemReset = 0x84000009u;
+static void platformPsciPower (PsciConduit conduit, uint32_t function)
+{
+  register uint64_t x0 __asm__ ("x0") = function;
   register uint64_t x1 __asm__ ("x1") = 0;
   register uint64_t x2 __asm__ ("x2") = 0;
   register uint64_t x3 __asm__ ("x3") = 0;
-  __asm__ volatile ("smc #0" : "+r" (x0) : "r" (x1), "r" (x2), "r" (x3) : "memory");
+  if (conduit == PsciConduit::smc) {
+    __asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) :
+                      : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory", "cc");
+  } else if (conduit == PsciConduit::hvc) {
+    __asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) :
+                      : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory", "cc");
+  }
+}
+
+__attribute__((noreturn)) static void platformStageReset (void)
+{
+  // The explicit stage probes use the same SMC conduit as the entry reset probe.
+  platformPsciPower (PsciConduit::smc, psciSystemReset);
   for (;;) { __asm__ volatile ("wfe"); }
 }
 
@@ -346,13 +379,15 @@ int ArmDTPlatform::haltRestart (unsigned int type)
   } else {
     ramoops_log_restart (reason);
   }
-  // Those do not return on a kernel that has them.
-  platformStageReset ();
+  // BootProgress handles the request when linked. Its weak hooks return on a standalone kernel.
+  platformPsciPower (haltConduit, action == PHALT_POWER_OFF ? psciSystemOff : psciSystemReset);
+  return -1;
 }
 
 bool ArmDTPlatform::start (IOService *provider)
 {
   PE_parse_boot_argn ("pagani-halt", &haltMode, sizeof (haltMode));
+  haltConduit = (haltMode == 1 || haltMode == 2) ? platformHaltConduit (provider) : PsciConduit::unavailable;
   rtcStart (provider);
   if (!IODTPlatformExpert::start (provider)) {
     return false;

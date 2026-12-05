@@ -10,6 +10,7 @@
  * boot-arg included, keeps the inherited behaviour for every request; so does every other request (kPEHangCPU, kPEPanicSync, the
  * panic notifications) in every mode.
  *
+ * Kernels without the BootProgress hooks issue the same requested power operation through the ADT's PSCI conduit.
  * Portable and free of IOKit, so that the host test covers this table. */
 #ifndef PAGANI_PLATFORM_HALT_H
 #define PAGANI_PLATFORM_HALT_H
