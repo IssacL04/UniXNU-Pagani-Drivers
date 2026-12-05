@@ -299,6 +299,7 @@ static void test_off(void)
     start_log();
     ufs_log_start();
     assert(!thread_starts && !op_count && !allocations);
+    assert(!strcmp(log_row, "LOG RAM only; UFS off"));
     assert(boot_log_export_put(1, 16, 0, "0123456789abcdef", 16) == -1);
     ufs_log_panic(0);
     assert(!ufs_log_panic_pending());
@@ -330,7 +331,13 @@ static void test_open(void)
     assert(ufs_log_writer_open() == 0 && ufs_log_writer_open() == 0);
     assert(!allocations && count_ops('o') == 2 && count_ops('w') == 0);
     open_state = 0;
+    power_held = 1;
+    unsigned before_hold = op_count;
+    assert(!ufs_log_writer_open() && op_count == before_hold);
+    assert(!strcmp(log_row, "LOG waiting: hardware hold"));
+    power_held = 0;
     assert(ufs_log_writer_open() == 1);
+    assert(!strcmp(log_row, "LOG UFS ready rounds=0 err=0"));
     // The first header is on the medium before any round: a new run replaces the old header at once.
     struct ufs_log_header h = medium();
     assert(h.version == UFS_LOG_VERSION && h.first_lba == FIRST_LBA && h.window_blocks == WINDOW_BLOCKS);

@@ -26,6 +26,12 @@ void line(Bringup &b, const char *text)
 int done(Bringup &b, int step)
 {
     b.step = step;
+    char text[64];
+    PwText t;
+    pw_text_start(&t, text, sizeof text);
+    pw_text_str(&t, "[wifi] step");
+    pw_text_kd(&t, "done", step);
+    line(b, text);
     if (b.opt.stopAfter != step) return 0;
     letGo(b);
     return kErrStopped;
@@ -106,6 +112,7 @@ void logRail(Bringup &b, const char *name, const char *when, uint16_t ppid, cons
         pw_text_kd(&t, "mv", r.millivolts);
     } else {
         pw_text_str(&t, " unread");
+        pw_text_kd(&t, "read_rc", r.readRc);
     }
     if (r.voted) pw_text_kd(&t, "voted", r.voted);
     if (r.skipped) pw_text_str(&t, " kept");
@@ -118,10 +125,12 @@ void railLine(Bringup &b, const char *when, unsigned i) {logRail(b, kRails[i].re
 void readPmic(Bringup &b, uint16_t ppid, RailResult &r)
 {
     r.read = 0;
+    r.readRc = -19;
     if (!b.hw->pmic || !ppid) return;
     uint8_t status = 0, enable = 0, mode = 0;
     uint16_t mv = 0;
-    if (b.hw->pmic(b.hw->ctx, ppid, &status, &enable, &mode, &mv)) return;
+    r.readRc = b.hw->pmic(b.hw->ctx, ppid, &status, &enable, &mode, &mv);
+    if (r.readRc) return;
     r.read = 1;
     r.status = status;
     r.enable = enable;
@@ -352,6 +361,14 @@ int powerOn(Bringup &b)
     if (ufsBefore.read && ufsAfter.read && (ufsAfter.millivolts < ufsBefore.millivolts || ((ufsBefore.enable & 0x80) && !(ufsAfter.enable & 0x80))))
         return failed(b, kStepRails, kErrRail, "S7I dropped");
     if (ufsAfter.read && ufsAfter.millivolts < kRails[ufs].chosenMv) line(b, "[wifi] WARN S7I below what peach needs");
+    // The shared wireless reference clock must be requested even when Bluetooth is off.
+    b.refClockRc = b.hw->vrm(b.hw->ctx, kRefClockResource, 4, 1, &b.refClockAddress);
+    pw_text_start(&t, text, sizeof text);
+    pw_text_str(&t, "[wifi] rfclka1");
+    pw_text_kx(&t, "addr", b.refClockAddress);
+    pw_text_kd(&t, "rc", b.refClockRc);
+    line(b, text);
+    if (b.refClockRc) return failed(b, kStepRails, kErrRefClock, "RF_CLK1 request failed");
     if ((rc = done(b, kStepRails))) return rc;
 
     // The endpoint's DMA crosses the PCIe NoC: its bus clock manager (SN4) at the cnss "high" level (avg/peak of path 0).

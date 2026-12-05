@@ -36,7 +36,7 @@ enum Step : int {
 enum Error : int {
     kErrNone = 0, kErrStopped = -1, kErrRail = -2, kErrRailRead = -3, kErrBus = -4, kErrPdc = -5, kErrLock = -6, kErrGdsc = -7,
     kErrRcg = -8, kErrBranch = -9, kErrPhy = -10, kErrLink = -11, kErrAtu = -12, kErrEndpoint = -13, kErrBar = -14, kErrSleepClock = -15,
-    kErrArgument = -22,
+    kErrRefClock = -16, kErrArgument = -22,
 };
 
 struct Hw {
@@ -83,7 +83,7 @@ struct Options {
 };
 
 // voted: the voltage sent (0: no voltage command); skipped: 1 when the rail was left at the voltage it had.
-struct RailResult {uint32_t address; int rc; uint8_t status, enable, mode; uint16_t millivolts, voted; uint8_t read, skipped;};
+struct RailResult {uint32_t address; int rc, readRc; uint8_t status, enable, mode; uint16_t millivolts, voted; uint8_t read, skipped;};
 
 struct Bringup {
     const Hw *hw = nullptr;
@@ -100,6 +100,8 @@ struct Bringup {
     RailResult phyRails[sizeof kPhyRails / sizeof kPhyRails[0]] = {};   // read only, in the survey
     // stage 2
     uint32_t busVote = 0;
+    uint32_t refClockAddress = 0;
+    int refClockRc = 0;
     int pdcSent = 0;
     // stage 3
     uint32_t pcsStatus = 0, phyPolls = 0, sidHash = 0, sidCfg = 0, portDebug0 = 0, portDebug1 = 0, linkStatus = 0, linkMs = 0;

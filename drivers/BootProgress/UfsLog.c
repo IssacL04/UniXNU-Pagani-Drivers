@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "UfsLog.h"
+#include "PeripheralStatus.h"
+#pragma weak boot_progress_io_row
 #include "RamoopsLog.h"
 #include "../NativeUfs/NativeUfsLog.h"
 
@@ -220,6 +222,19 @@ static void ufs_put_dec(struct ufs_line *l, uint64_t value)
     l->text[l->used] = 0;
 }
 
+static void writer_row(const char *state)
+{
+    if (!boot_progress_io_row) return;
+    struct ufs_line l;
+    l.used = 0;
+    ufs_put_str(&l, "LOG "); ufs_put_str(&l, state);
+    if (live) {
+        ufs_put_str(&l, " rounds="); ufs_put_dec(&l, live->rounds);
+        ufs_put_str(&l, " err="); ufs_put_dec(&l, w.write_errors);
+    }
+    boot_progress_io_row(PAGANI_IO_LOG, l.text);
+}
+
 static uint32_t elapsed_us(uint64_t since)
 {
     const uint64_t ticks = ufs_log_platform_counter() - since, us = w.hz ? ticks * 1000000 / w.hz : 0;
@@ -296,6 +311,7 @@ static void writer_stop(uint32_t state, const char *why, uint64_t value)
     __atomic_store_n(&writer_stopped, 1, __ATOMIC_RELEASE);
     if (export_lock) ufs_log_platform_unlock(export_lock);
     native_ufs_log_close();
+    writer_row(why);
 }
 
 // Returns 1 when the window is open and the first header is on the medium, 0 to try again, -1 when it was refused for good.
@@ -305,12 +321,14 @@ int ufs_log_writer_open(void)
     uint64_t first = 0, blocks = 0;
     const char *why = "";
     struct ufs_line l;
+    if (ufs_log_platform_power_held()) { writer_row("waiting: hardware hold"); return 0; }
     if (!native_ufs_log_open(&first, &blocks, &why)) {
-        if (ufs_same_text(why, "no root layout")) return 0;
+        if (ufs_same_text(why, "no root layout")) { writer_row("waiting: root"); return 0; }
         l.used = 0;
         ufs_put_str(&l, "ufslog refused: ");
         ufs_put_str(&l, why);
         ramoops_log_line(RAMOOPS_KIND_RESET, l.text);
+        writer_row(l.text);
         return -1;
     }
     const uint32_t count = blocks > UFS_LOG_SLOT_FIRST ? (uint32_t)((blocks - UFS_LOG_SLOT_FIRST) / UFS_LOG_SLOT_BLOCKS) : 0;
@@ -390,6 +408,7 @@ int ufs_log_writer_open(void)
     ufs_put_dec(&l, w.period_ms);
     ufs_put_str(&l, w.panic_on ? " ms" : " ms, no last snapshot");
     ramoops_log_line(RAMOOPS_KIND_RESET, l.text);
+    writer_row(w.errors ? "write failed" : "UFS ready");
     return 1;
 }
 
@@ -502,6 +521,7 @@ static int writer_round(uint64_t now)
             writer_stop(UFS_LOG_STATE_ERRORS, "writes failed in rounds in a row:", w.errors);
             return 0;
         }
+        writer_row("write failed");
         return 1;
     }
     w.errors = 0;
@@ -537,6 +557,7 @@ static int writer_round(uint64_t now)
     export_named = h->export_generation;
     ufs_log_platform_unlock(export_lock);
     __atomic_store_n(&live, h, __ATOMIC_RELEASE);
+    writer_row("UFS saved");
     if (!(round % UFS_LOG_CHECK_ROUNDS)) writer_stats(h);
     return 1;
 }
@@ -564,6 +585,8 @@ unsigned ufs_log_writer_tick(void)
         w.next_round = now + w.hz * w.period_ms / 1000;
         if (!writer_round(now)) return 0;
     }
+    if (held) writer_row("UFS held");
+    else if (w.held) writer_row("UFS ready");
     w.held = held;
     if (now - w.start < w.hz * UFS_LOG_EARLY_MS / 1000) return UFS_LOG_EARLY_TICK_MS;
     return last_seconds ? UFS_LOG_FINAL_TICK_MS : UFS_LOG_TICK_MS;
@@ -599,14 +622,23 @@ static int writer_started, panic_flushed;
 void ufs_log_start(void)
 {
     uint32_t mode = 0;
-    if (writer_started || !ufs_log_platform_arg("sheng-log", &mode) || mode != 1) return;
+    if (writer_started) return;
+    if (!ufs_log_platform_arg("sheng-log", &mode) || mode != 1) {
+        if (ufs_log_platform_arg("pagani-ramoops", &mode) && mode) writer_row("RAM only; UFS off");
+        return;
+    }
     writer_started = 1;
     if (!native_ufs_log_open || !native_ufs_log_write || !native_ufs_log_sync || !native_ufs_log_close || !native_ufs_export_blocks ||
         !native_ufs_store_gpt_check) {
+        writer_row("no UFS log provider");
         ramoops_log_line(RAMOOPS_KIND_RESET, "ufslog: sheng-log=1 but this kernel has no NativeUfs log window");
         return;
     }
-    if (!ufs_log_platform_start()) ramoops_log_line(RAMOOPS_KIND_RESET, "ufslog: the writer thread did not start");
+    writer_row("waiting: root");
+    if (!ufs_log_platform_start()) {
+        writer_row("thread failed");
+        ramoops_log_line(RAMOOPS_KIND_RESET, "ufslog: the writer thread did not start");
+    }
 }
 
 int boot_log_export_put(uint32_t generation, uint32_t total, uint32_t offset, const void *data, uint32_t size)

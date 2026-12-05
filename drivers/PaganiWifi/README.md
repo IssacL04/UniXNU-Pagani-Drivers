@@ -1,18 +1,25 @@
 # PaganiWifi
 
+IO11 maps the existing 48 MiB physical DMA pool at 0xc0000000 into a 32-bit device window at 0x20000000, using the stage-1 table design from [piano d4a2920](https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/d4a292050cf8085915854ebeb244c177d7ed6316/package/PianoWifi/WifiSmmuWindow.h). It takes over only the exact Wi-Fi stream under the shared SMMU lock, disables PCI bus mastering while programming, checks register readback and keeps other streams intact. Firmware allocations and M3 addresses use that window. HOST_CAP DDR range remains absent. The Metal candidate enables the existing RDDM export with `pagani-wifi-log=15`. Host tests and the ARM64 build pass; the IO10 line-192 ELF transfer assertion still needs a device retest.
+
+The third local image reports `WIFI f2 e0 i52 11235 3 failed to start firmware: -5`. This message comes from the firmware-ready path after QMI firmware-start configuration fails; the final summary does not identify which request failed. The next candidate displays the last 12 existing stack logs in reverse order while waiting at step 602 with stack stage below 4. Each line uses three 44-character pages (`L01a`, `L01b`, `L01c`), advancing every three seconds, with time/level removed from the screen only. RAM logs retain their original content. The actual formatter passes previous-error, all-page, ring-wrap, bounds and failure-precedence regressions. Firmware request behavior is unchanged; association and networking remain unverified.
+
+The 2026-11-08 local-io phone test advances to `s-306 e-11 fw0 net0 mac3 irq0`: PCIe has not reached L0 within one second; firmware has not started. The next candidate requests the missing shared `rfclka1` VRM clock (+4 = 1) before WLAN_EN, using the same resource as PaganiBt and the sun/pineapple clock table. Request failure stops at `-202/-16`; S7I guards remain in place. A link timeout now displays `d` PORT_DEBUG0/1, `ph` PCS status, `sl` sleep-clock result and `rf` reference-clock request result. These fields use the captured bring-up state, with no additional MMIO after failure. Host regression passes; whether the clock request restores this phone's PCIe link remains unverified.
+
+Run 42 reaches the desktop but stops Wi-Fi at `s-202 e-3 fw0 net0`: S7I readback fails before any rail vote or firmware load. Its PPID `0x8ad` agrees with the PKX110 live DT; the exact transport failure is still unknown. The candidate preserves that read error and shows `WIFI s… e… pm… p… a…` when a PMIC read fails: `pm` is the underlying error, `p` the hex PPID and `a` the APID (negative when lookup fails). Errors distinguish missing channel (-19), denied (-13), dropped (-11), failed (-5), timeout (-110), unsupported layout (-95) and MMIO mapping (-14). RAM/IOLog also record owner, raw status, arbiter version and channel count. S7I remains guarded; `pagani-wifi-s7i=1` is not enabled.
+
 The OnePlus 13T (PKX110, SM8750) Wi-Fi: the Qualcomm peach chip (PCIe `17cb:110e`, peach_v2, WCN7880 family) on PCIe0, brought up
 by the board code, booted, run by the Ath12kWifi stack (a copy with a peach entry, `Ath12kWifi/`) and offered to iPadOS 17.7.11
 (21H461) as an Apple80211 interface `en0`. A port of UniXNU-sheng's working Wi-Fi ([UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)
 `08cde20e`: `package/WifiProbe.cpp`, `WifiPcieTables.h`, `MhiBoot.c`, `WifiNet.cpp`; Ath12kWifi `f6bf561`; BSD-2-Clause-Patent,
 each ported file names its source) to the 13T's facts (`PaganiWifiTables.h`, from `build-userspace/a830-inputs/wifi/facts.md`).
 
-Off by default. Without `pagani-wifi=N` (N = 1..6) `pagani_wifi_start` (Stage7Probe) returns at once: nothing is mapped, allocated or
+The driver is off by default; the 2026-11-07 Metal follow-up profile explicitly selects `pagani-wifi=6` and adds a `wlan` ADT node. Without `pagani-wifi=N` (N = 1..6) `pagani_wifi_start` (Stage7Probe) returns at once: nothing is mapped, allocated or
 started. Nothing panics: every failure is a step number and an error in `pagani_wifi_status` and a `[wifi]` line in the BootProgress
-ramoops log (U records, `pagani-ramoops=1`); the thread then parks. Nothing is ever written to the phone's storage. What may hang runs with
+ramoops log (U records, `pagani-ramoops=1`); the thread then parks. The driver reads firmware; the separate `sheng-log=1` writer can persist its diagnostics. What may hang runs with
 the UFS log's writer held (below).
 
-**Hardware status: nothing here has run on the phone yet.** Host model tests and kernel-flag builds pass (below); every stage needs
-a device round.
+Run 41 reaches the desktop but the Wi-Fi switch cannot stay enabled and the address is N/A. The follow-up `WIFI s… e… fw… net… mac… irq…` screen row reports the last step/error, stack stage, network publication and MSI count. MAC bits 1/2/4 mean derived from unique-chip-id / chosen property present / arm-io/wlan property present; 7 does not establish networking. Each completed bring-up step and each failure updates the row, then stack state refreshes once a second. The new diagnostics have host and ARM64 component checks; device initialization remains unqualified.
 
 ## Stages (`pagani-wifi=N`, each includes the ones before)
 
@@ -21,7 +28,7 @@ a device round.
 | 1 | survey (reads only) | GCC votes, GDSCs, the 12 branch halts, the 8 WLAN pins, the 7 rails and the 4 LDOs the PCIe PHY may hang on through the SPMI observer (state, set point, mode), the PMK8550 gpio3 sleep clock pin; PARF/DBI only when the GDSC is on and the controller's clocks run (a read of an unclocked block stalls the bus) | windows of `PaganiWifiTables.h` |
 | 2 | power | sleep clock pin (owner-checked, sheng's 5 writes) → the 7 RPMh rails in cnss2's order, each mode 7, voltage, enable (S7I and the rules: see below) → PCIe NoC BCM `SN4` (cnss "high") → AOSS PDC messages (`pagani-wifi-pdc`) → PERST# low, CLKREQ# func 1, WLAN_EN low 150 ms then high, 60 ms → GDSC collapse votes `0x5214c` bits 0/2 cleared → aux/rchng RCGs, pipe mux on TCXO, branch votes `0x52008`/`0x52000` under the lock word `sm8750_gcc_vote_owner`, TCSR `0xf204008` clkref → BCR pulses | GCC/TLMM/TCSR offsets, rails, pins |
 | 3 | link | PARF (RC, DBI 0x40000000, iATU 0x40001000, slave space) → the running devicetree's 128-write `qcom,phy-sequence` (QMP v7), pipe mux to the PHY before the reset release/start, PHYSTATUS → BDF-to-SID (endpoint 01:00.0 → hash 0x15 → stream 0x1401) → root port bus numbers, command, Gen cap (`pagani-wifi-gen`, default 2) → PERST# high after ≥ 100 ms → LTSSM → L0 within 1 s → iATU region 0 as the config window → up to 1 s for the endpoint to answer (the vendor driver's wait) → endpoint ID must be `17cb:110e` | PHY sequence, windows moved to 0x4000_0000 |
-| 4 | endpoint | DMA window (`pagani-wifi-dma` MiB, default 48, at `pagani-wifi-dmapa`, default 0xc0000000: low memory outside XNU's window, write-combined) → stream 0x1401 as a VA64 bypass bank of apps_smmu (Sm8750Platform `SmmuTakeover.h`, the planner NativeUfs uses) → iATU region 1 MEM window, root port base/limit → BAR0 sized and placed (2 MiB → 0x40400000) → BAR0 mapped → MHI registers (all ones: the stage fails there), BHI EE, then TCSR_SOC_HW_VERSION through the 0x3278 window | SMMU, BAR, low memory |
+| 4 | endpoint | DMA window (`pagani-wifi-dma` MiB, default 48, at `pagani-wifi-dmapa`, default 0xc0000000: low memory outside XNU's window, write-combined) → stream 0x1401 through a 32-bit stage-1 apps_smmu window at 0x20000000 (`WifiSmmuWindow.h`, 2 MiB blocks, non-cacheable walks) → iATU region 1 MEM window, root port base/limit → BAR0 sized and placed (2 MiB → 0x40400000) → BAR0 mapped → MHI registers (all ones: the stage fails there), BHI EE, then TCSR_SOC_HW_VERSION through the 0x3278 window | SMMU, BAR, low memory |
 | 5 | firmware + own MHI boot | waits (≤ 300 s) for `amss.bin`, the chip power-up writes if asked (`pagani-wifi-chipreset`, default none), the iMSI receiver (SPI 141) or polling, then WifiMhiLoad: boot loader by BHI, the second ELF of `amss20.bin` (from 512 KiB) by BHIe in 512 KiB segments, contexts before the loader and after its reset, BAR0 and the decode put back if the endpoint's PCIe core restarts, to mission mode. Diagnostic only: the stack is not started | firmware layout |
 | 6 | stack + network | the component recipe builds with the stack; a kernel without it fails at once, `[wifi] FAIL step=601 err=-78`, nothing mapped or powered. `/chosen/mac-address-wifi0` (written synchronously in `pagani_wifi_start`, before launchd and MobileGestalt look), the firmware files, `nw_wifi_start` (the stack does its own MHI/QMI), the loop on MSI (or 1 ms polling), the host's restart of the firmware after its calibration, and once the station exists the late registration of `PaganiWifiNet.cpp`'s classes and `en0` | QMI hooks of `Ath12kWifi/tools/peach.py` |
 
@@ -172,11 +179,11 @@ wifid's traffic with this driver, from `/usr/sbin/wifid`, IO80211.framework, Cor
 Requests answered EOPNOTSUPP are listed in `工具/gpu-test-loop/wifi-rounds.py` `REFUSED_KNOWN`, each one read for what wifid does without it; a type outside
 that list in a round's log is a path this reading missed.
 
-No ADT node `wlan` is needed for wifid: it already runs on this kernel (pid 43 at 14.956 s in the run of 2026-11-01, no such node in the
+The earlier reference kernel ran wifid without an ADT node `wlan`: it already runs on this kernel (pid 43 at 14.956 s in the run of 2026-11-01, no such node in the
 ADT). launchd's `_LimitLoadToDeviceTree` asks `IODTFindMatchingEntries`, and the `gop-display` nub Stage7Probe makes has IOResources for
 a provider, so `IOPlatformDevice::compareName` calls `compareNubName` through a vtable slot IOResources does not have and every name
 matches. That is a bug this driver happens to profit from: should somebody fix that nub, wifid stops starting, and
-`build-userspace/a830-inputs/wifi/integrate/board-adt-wlan.diff` is the way back.
+the current Metal candidate therefore adds the explicit `wlan` node instead of relying on that accidental match.
 
 ## Tests
 
@@ -184,7 +191,7 @@ matches. That is a bug this driver happens to profit from: should somebody fix t
 layout), MHI load (boot ROM/loader model), DMA window, PMIC (SPMI arbiter model), firmware sources (FAT16 4 KiB sectors/FAT32 + seed, the
 seed-first order of the two `/odm` files), bring-up (simulated PCIe0 corner: order, values, rail rules, every failure path, a survey that
 writes nothing), Apple80211 layouts, the network service (`PaganiWifiNet.cpp` itself against stub kernel headers and a model of the module: Settings
-request by request), SMMU stream (the real `SmmuTakeover.h`), RDDM reader (a synthetic BHIe table; its export unpacked by
+request by request), SMMU window (`WifiSmmuWindow.h`: boundaries, exclusive takeover, failure paths and preservation of UFS/USB streams), RDDM reader (a synthetic BHIe table; its export unpacked by
 the UFS log's reader), the log gate, the writer's holds (the model hangs in each stretch; the kernel glue's own bit and stretches by text), and
 with `Ath12kWifi/deps` the station code (`Ath12kWifi/tools/sta-sim.sh`: join, leave, a join from a joined network, a wrong key) and the whole
 stack (`Ath12kWifi/tools/peach-sim.sh`: WCN7850, and peach's calibration pass in six cases). `python3 Test/mutate-pagani-wifi.py`: each
@@ -200,8 +207,9 @@ In order: stage 2 stopped at 204 (do the rails answer and does S7I stay, with UF
 `17cb:110e`, Gen/width, SMMU bank, BAR0 size, chip version, the first real `native_ufs_part_*` reads, the low DMA window, does the PBL take
 the loader, the split image, MSI), stage 6 (does the firmware run under this stack at all, calibration and the host's restart, then `en0`,
 scan, join, DHCP, then Settings: `工具/gpu-test-loop/wifi-rounds.py` `WALK`). When the firmware crashes the log has the root port's AER registers, the stream's SMMU state and what the RAM dump says
-(`rddm` lines); `pagani-wifi-m3`, `-qdss`, `-features`, `-pdc`, `-cbc` are the variables after that. RF_CLK1 is not voted here; if peach
-needs it, a BCM/VRM entry.
+(`rddm` lines); `pagani-wifi-m3`, `-qdss`, `-features`, `-pdc`, `-cbc` are the variables after that. RF_CLK1 is requested through `rfclka1` before WLAN_EN; the second local image advances beyond the earlier PCIe L0 timeout.
+
+The fourth local image reaches the calibration report, then firmware system error and mode 7 timeout (`-110`); the later WLAN INI `-5` is a downstream error. AUX_UC first returns result 1/error 90 (incompatible state), which does not establish the crash cause. The next diagnostic candidate enables BOOT messages so the existing RDDM notification hook can run even before normal reset readiness. After the scan, the screen prioritizes stored `rddm` assertions/summary pages as `R01a/b/c`; it falls back to the ordinary `L` pages when none are present. Calibration and firmware choices are unchanged. Host formatter, reader and quiet checks pass; the phone has not run this change.
 
 Known limits: no power-down path (the rails and the link stay up until reboot), no suspend, no 6 GHz, WPA2-PSK/CCMP or open networks
 only (no SAE, no required PMF), nothing joined from Settings stays remembered across a boot (the keychain and the known networks live on

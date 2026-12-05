@@ -20,7 +20,7 @@ static struct {
     uint8_t owner[APIDS];
     uint8_t regs[APIDS][256];
     uint32_t obs_cmd[APIDS], chan_wdata[APIDS], chan_status[APIDS];
-    int fail_status, deny;
+    int fail_status, deny, timeout;
     unsigned writes;
     struct {unsigned apid; uint8_t reg, value;} log[16];
 } A;
@@ -42,7 +42,7 @@ static uint32_t obs_read(void *ctx, uint32_t off)
     (void)ctx;
     const unsigned apid = off / 0x20, r = off % 0x20;
     CHECK(apid < APIDS);
-    if (r == 0x08) return A.fail_status ? 2u : 1u;
+    if (r == 0x08) return A.timeout ? 0u : A.fail_status ? (uint32_t)A.fail_status : 1u;
     if (r == 0x18) return A.regs[apid][(A.obs_cmd[apid] >> 4) & 0xff];
     return 0;
 }
@@ -107,9 +107,16 @@ int main(void)
     uint16_t mv = 0;
     CHECK(pw_pmic_rail(&io, 0x8ad, &st, &en, &md, &mv) == 0 && st == 0x80 && en == 0x80 && md == 6 && mv == 1312);
     CHECK(pw_pmic_rail(&io, 0x1c8, &st, &en, &md, &mv) == 0 && mv == 2800);
-    A.fail_status = 1;
+    A.fail_status = 2;
     CHECK(pw_pmic_rail(&io, 0x5c3, &st, &en, &md, &mv) == PwSpmiIoError);
+    A.fail_status = 4;
+    CHECK(pw_pmic_rail(&io, 0x5c3, &st, &en, &md, &mv) == PwSpmiDenied);
+    A.fail_status = 8;
+    CHECK(pw_pmic_rail(&io, 0x5c3, &st, &en, &md, &mv) == PwSpmiDropped);
     A.fail_status = 0;
+    A.timeout = 1;
+    CHECK(pw_pmic_rail(&io, 0x5c3, &st, &en, &md, &mv) == PwSpmiTimeout);
+    A.timeout = 0;
     CHECK(A.writes == 0);
 
     /* the sleep clock: off; a read-only look writes nothing; then switched on with sheng's five writes, in order */
@@ -134,7 +141,7 @@ int main(void)
     /* a write the arbiter refuses stops the sequence there */
     reset();
     A.deny = 1;
-    CHECK(pw_pmic_sleep_clock(&io, 1, &s) == PwSpmiIoError && A.writes == 0 && s.written == 0);
+    CHECK(pw_pmic_sleep_clock(&io, 1, &s) == PwSpmiDenied && A.writes == 0 && s.written == 0);
     printf("PASS PMIC: %u checks\n", checks);
     return 0;
 }

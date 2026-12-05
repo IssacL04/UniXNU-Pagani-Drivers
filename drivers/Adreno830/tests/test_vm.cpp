@@ -55,7 +55,7 @@ static bool syncAfterMap;   /* the programmer's sync_after_map (A830Smmu sets it
 static const ArmSmmu4KStream routes[2]={{0,0},{3,1}};
 
 struct Fixture {
-    NativeAdrenoMemory tables,object;
+    NativeAdrenoTablePages tables;NativeAdrenoMemory object;
     ArmSmmu4KLiveArena arena;
     ArmSmmu4KLiveState state{};
     ArmSmmu4KLiveVisibility visibility;
@@ -74,12 +74,11 @@ static void smmuReset()
 static IOReturn exposed(Fixture &s,size_t capacity=32,size_t pages=16,uint64_t base=0x800000,size_t tablePages=0,unsigned inputBits=32)
 {
     smmuReset();
-    if(!tablePages)tablePages=std::max(size_t(32),pages/512+8);
-    IOReturn status=s.tables.allocate(tablePages*4096,36,true,tablePages*4096);if(status)return status;
-    status=NativeAdrenoPrepareSmmuMemory(&s.tables,inputBits,36,base,pages*UINT64_C(4096),0,pages,&s.arena,&s.state,&s.visibility);
+    (void)tablePages;
+    IOReturn status=NativeAdrenoPrepareSmmuMemory(&s.tables,inputBits,36,base,pages*UINT64_C(4096),0,pages,&s.arena,&s.state,&s.visibility);
     if(status)return status;
-    s.context=(ArmSmmu4KContextConfig){.lower=&s.arena.config,.lower_tables=&s.state.tables,
-        .id0=0x4C017E18,.id2=0x5511,.asid=1,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1};
+    s.context=(ArmSmmu4KContextConfig){.lower=&s.arena.config,.upper=nullptr,.lower_tables=&s.state.tables,.upper_tables=nullptr,
+        .id0=0x4C017E18,.id2=0x5511,.asid=1,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1,.ttbr0_switched=0};
     const NativeAdrenoSmmuBinding binding{&programmer,&s.context,0,A830SmmuModel::cb(0),routes,2};
     NativeAdrenoVmRegion lower={&s.tables,&s.arena,&s.state};
     return s.vm.attach(binding,&lower,nullptr,capacity,1000);
@@ -441,7 +440,7 @@ static void apertures()
     for(unsigned gib:{4u,2u}) {
         Fixture s;
         const size_t leaves=size_t(gib)<<18,pages=gib==4?2053:1027;
-        CHECK(exposed(s,64,leaves,0,pages)==kIOReturnSuccess && s.state.tables.table_pages==pages);
+        CHECK(exposed(s,64,leaves,0,pages)==kIOReturnSuccess && s.state.tables.table_pages==1);
         CHECK(s.vm.reserveWindow(0,0x100000)==kIOReturnSuccess && s.vm.reserveWindow(0x4000000,0xC00000)==kIOReturnSuccess);
         NativeAdrenoMemory bo,ring;
         CHECK(!bo.allocate(0x2000,36,false,0x2000) && !ring.allocate(0x8000,36,true,0x8000));
@@ -460,14 +459,35 @@ static void apertures()
 /* What a stage-1 walk from the root (level 1, one contiguous pool) finds for va: the leaf, 0 for an invalid entry on the way. */
 static uint64_t walked(const Fixture &s,uint64_t va)
 {
-    const uint64_t base=s.tables.spans()[0].physical,address=UINT64_C(0xFFFFFFFFF000);
-    const volatile uint64_t *tables=static_cast<const volatile uint64_t *>(s.tables.mapping());
-    uint64_t entry=tables[va>>30];
-    if((entry&3)!=3)return 0;
-    entry=tables[((entry&address)-base)/8+((va>>21)&511)];
-    if((entry&3)!=3)return 0;
-    return tables[((entry&address)-base)/8+((va>>12)&511)];
+    const auto *provider=s.tables.provider();
+    const volatile uint64_t *table=provider->find(provider->cookie,s.arena.config.table_physical);
+    for(unsigned level=s.state.tables.start_level;level<3;++level) {
+        if(!table)return 0;
+        const uint64_t entry=table[(va>>(12+9*(3-level)))&511];
+        if((entry&3)!=3)return 0;
+        table=provider->find(provider->cookie,entry&UINT64_C(0xFFFFFFFFF000));
+    }
+    return table?table[(va>>12)&511]:0;
 }
+static void allocationFailure()
+{
+    Fixture s;NativeAdrenoMemory first,next;
+    CHECK(!exposed(s,64,size_t(1)<<22,0,0,34));
+    CHECK(!first.allocate(4096,36,true,4096) && !next.allocate(4096,36,true,4096));
+    uint64_t firstHandle=0,nextHandle=0;
+    CHECK(!s.vm.map(&first,0,0x200000,3,0,2,&firstHandle));
+    const uint64_t original=walked(s,0x200000);
+    fixture.allocation_fail=true;
+    CHECK(s.vm.map(&next,0,UINT64_C(0x100000000),3,0,2,&nextHandle)==kIOReturnNoMemory);
+    CHECK(!nextHandle && !next.deviceReferences() && !s.vm.poisoned());
+    CHECK(s.vm.objectCount()==1 && s.vm.spanCount()==1 && walked(s,0x200000)==original);
+    CHECK(!walked(s,UINT64_C(0x100000000)));
+    fixture.allocation_fail=false;
+    CHECK(!s.vm.map(&next,0,UINT64_C(0x100000000),3,0,2,&nextHandle));
+    CHECK(!s.vm.unmap(nextHandle) && !s.vm.unmap(firstHandle));
+    CHECK(!next.release() && !first.release());release(s);
+}
+
 /* The 16 GiB aperture, the default since 2026-10-31 (8209 table pages, 1 << 22 leaves, a 34-bit input): every client window from slot 5 up
  * lies past 4 GiB, which nothing but this aperture reaches. A BO across 4 GiB (no window holds one since 2026-11-01; the VM does not care) and one in the last page of
  * the top window land in the right leaves; the unmap's TLBIVAL carry the page numbers past 32 bits whole; a leaf above 4 GiB is not
@@ -475,7 +495,7 @@ static uint64_t walked(const Fixture &s,uint64_t va)
 static void wideAperture()
 {
     Fixture s;
-    CHECK(exposed(s,64,size_t(1)<<22,0,8209,34)==kIOReturnSuccess && s.state.tables.table_pages==8209);
+    CHECK(exposed(s,64,size_t(1)<<22,0,8209,34)==kIOReturnSuccess && s.state.tables.table_pages==1);
     CHECK(s.vm.reserveWindow(0,0x100000)==kIOReturnSuccess && s.vm.reserveWindow(0x4000000,0xC00000)==kIOReturnSuccess);
     NativeAdrenoMemory across,top,below,above;
     CHECK(!across.allocate(0x4000,36,true,0x4000) && !top.allocate(0x1000,36,false,0x1000) && !below.allocate(0x1000,36,false,0x1000) &&
@@ -513,7 +533,9 @@ static void coherentWalk()
     CHECK(!bo.allocate(4096,36,false,4096) && !bo.makeWriteCombined());
     uint64_t handle=0;
     unsigned before=tableCleans;
-    CHECK(!s.vm.map(&bo,0,0x800000,3,0,2,&handle) && tableCleans==before+1 && !s.vm.unmap(handle) && tableCleans==before+2);
+    CHECK(!s.vm.map(&bo,0,0x800000,3,0,2,&handle));
+    CHECK(tableCleans==before+2*(s.tables.pageCount()-1)+1);
+    before=tableCleans;CHECK(!s.vm.unmap(handle) && tableCleans==before+1);
     CHECK(s.vm.setTableWalkCoherent(true)==kIOReturnSuccess && s.vm.tableWalkCoherent());
     before=tableCleans;
     CHECK(!s.vm.map(&bo,0,0x800000,3,0,2,&handle) && !s.vm.unmap(handle) && tableCleans==before);
@@ -555,10 +577,9 @@ static void poisoning()
     {
         Fixture s;
         model.boot(78);prog=Programmer{};prog.verify=kIOReturnIOError;
-        CHECK(s.tables.allocate(32*4096,36,true,32*4096)==kIOReturnSuccess);
         CHECK(!NativeAdrenoPrepareSmmuMemory(&s.tables,32,36,0x800000,16*4096,0,16,&s.arena,&s.state,&s.visibility));
-        s.context=(ArmSmmu4KContextConfig){.lower=&s.arena.config,.lower_tables=&s.state.tables,
-            .id0=0x4C017E18,.id2=0x5511,.asid=1,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1};
+        s.context=(ArmSmmu4KContextConfig){.lower=&s.arena.config,.upper=nullptr,.lower_tables=&s.state.tables,.upper_tables=nullptr,
+            .id0=0x4C017E18,.id2=0x5511,.asid=1,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1,.ttbr0_switched=0};
         NativeAdrenoVmRegion lower={&s.tables,&s.arena,&s.state};
         const NativeAdrenoSmmuBinding binding{&programmer,&s.context,0,A830SmmuModel::cb(0),routes,2};
         CHECK(s.vm.attach(binding,&lower,nullptr,32,1000)==kIOReturnIOError && s.vm.poisoned() && prog.faults==1);
@@ -643,11 +664,10 @@ static void kitStreams()
     const ArmSmmu4KIo io{peer,sizeof peer,pr32,pr64,pw32,pw64,pbar};
     peer[0x20/4]=(1u<<30)|(1u<<27)|(4u<<9)|8;peer[0x24/4]=0x40000010;peer[0x28/4]=0x1433;peer[0]=0x436;
     for(unsigned i=0;i<8;++i)peer[(0xc00+4*i)/4]=0x20000;
-    NativeAdrenoMemory tables;ArmSmmu4KLiveArena arena;ArmSmmu4KLiveState state{};ArmSmmu4KLiveVisibility visibility;
-    CHECK(!tables.allocate(32*4096,40,true,32*4096));
+    NativeAdrenoTablePages tables;ArmSmmu4KLiveArena arena;ArmSmmu4KLiveState state{};ArmSmmu4KLiveVisibility visibility;
     CHECK(!NativeAdrenoPrepareSmmuMemory(&tables,32,40,0x800000,16*4096,0,16,&arena,&state,&visibility));
-    ArmSmmu4KContextConfig context{.lower=&arena.config,.lower_tables=&state.tables,.id0=peer[0x20/4],.id2=peer[0x28/4],
-        .asid=1,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1};
+    ArmSmmu4KContextConfig context{.lower=&arena.config,.upper=nullptr,.lower_tables=&state.tables,.upper_tables=nullptr,.id0=peer[0x20/4],.id2=peer[0x28/4],
+        .asid=1,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1,.ttbr0_switched=0};
     ArmSmmu4KProgramResult programmed;
     CHECK(ArmSmmu4KProgramDisabledContext(&io,2,&context,1000,&programmed)==ArmSmmu4KSuccess);
     ArmSmmu4KStreamState streams{};ArmSmmu4KStreamResult result;
@@ -703,6 +723,7 @@ int main()
     const unsigned policy=coherencePolicy();
     apertures();
     wideAperture();
+    allocationFailure();
     coherentWalk();
     poisoning();
     const unsigned synced=syncAfterMapCases();
@@ -711,7 +732,7 @@ int main()
     kitStreams();
     const unsigned threaded=concurrent();
     std::printf("PASS: VM over the A830 programmer: attach proves regions and routes once, %u map/unmap rounds under pending faults "
-        "never poison, per-buffer fence unmap, 64-bit TLBIVAL, 4 GiB (2053), 2 GiB (1027) and 16 GiB (8209, BOs across and past 4 GiB) apertures with reserved windows, "
+        "never poison, per-buffer fence unmap, 64-bit TLBIVAL, 4 GiB, 2 GiB and 16 GiB (on-demand tables, BOs across and past 4 GiB, allocation rollback) apertures with reserved windows, "
         "%u coherence-policy checks, coherent table walk, 3 poisoning paths, kit-stream attach, %u locked concurrent transactions\n",
         rounds,policy,threaded);
 }

@@ -41,7 +41,8 @@ struct NativeAdrenoGpuContextConfig {
     bool write_combined_pool;       /* the pool's pages write-combined once (user BOs are write-combined) */
 };
 class NativeAdrenoGpuContext final {
-    NativeAdrenoMemory tables_,guard_,buffers_[GpuBufferCount];
+    NativeAdrenoTablePages tables_;
+    NativeAdrenoMemory guard_,buffers_[GpuBufferCount];
     uint64_t handles_[GpuBufferCount]{};
     NativeAdrenoSmmuContext smmu_;
     NativeAdrenoVm vm_;

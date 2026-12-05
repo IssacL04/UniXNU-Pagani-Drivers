@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /* Included by the IOKit publisher; no allocation or GPU lock in a trace write. */
 #include "NativeGpuTraceStore.h"
+#include "NativeGpuLatency.h"
+#include "NativeGpuThreadTargets.h"
+static NativeGpuLatencyWaits gpuLatencyWaits;
+static NativeGpuThreadTargets gpuThreadTargets;
+extern "C" uint64_t native_gpu_role_thread(uint32_t pid,uint32_t role) {return gpuThreadTargets.find(pid,role);}
 static NativeGpuTraceStore gpuTrace;
 static uint32_t gpuTraceOn,gpuPixelsOn;
 static NativeGpuTraceRecord *gpuMetadata;
@@ -26,20 +31,25 @@ static void gpuTraceInit()
 extern "C" int native_gpu_trace_enabled(void) {return __atomic_load_n(&gpuTraceOn,__ATOMIC_ACQUIRE);}
 extern "C" void native_gpu_trace_record(uint32_t event,uint32_t pid,const uint64_t *values,uint32_t count)
 {
-    if(!native_gpu_trace_enabled() || count>12 || (count && !values))return;
+    if(!native_gpu_trace_enabled() || count>12 || (count && !values) ||
+       (!__atomic_load_n(&gpuPixelsOn,__ATOMIC_ACQUIRE) && !native_gpu_latency_event(event,values,count)))return;
     NativeGpuTraceRecord record{};uint64_t ns=0;
     absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
     record.us=ns/1000;record.event=event;record.pid=pid;
     for(uint32_t i=0;i<count;++i)record.value[i]=values[i];
+    if(event==GpuTraceDisplayFence && count>=9 && !gpuLatencyWaits.keep(record.us,pid,record.value[0],(uint32_t)record.value[1],record.value[2],record.value[9]))return;
+    if(event==GpuTraceThread && count>=2)gpuThreadTargets.record(pid,(uint32_t)record.value[1],record.value[0]);
     record.sequence=gpuTrace.push(record);
-    const bool meta=event<=3 || event==GpuTraceImport || event==46 || event==47 || event==48 || event==56 || event==57 || event==58 || event==59;
+    const bool meta=event<=3 || event==GpuTraceThread || event==GpuTraceProblem || event==GpuTraceImport || event==46 || event==47 || event==48 || event==56 || event==57 || event==58 || event==59;
     uint32_t free=0;
     if(meta && gpuMetadata && __atomic_compare_exchange_n(&gpuMetadataBusy,&free,1,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
         unsigned pick=NativeGpuTraceMetadata;
         for(unsigned i=0;i<NativeGpuTraceMetadata;++i) {
             auto &m=gpuMetadata[i];
             if(!m.event && pick==NativeGpuTraceMetadata)pick=i;
-            if(m.event==event && m.pid==pid && (event!=GpuTraceImport || m.value[3]==record.value[3]) &&
+            if(m.event==event && m.pid==pid &&
+               (event!=GpuTraceThread || m.value[1]==record.value[1]) &&
+               (event!=GpuTraceProblem || !memcmp(m.value,record.value,sizeof m.value)) && (event!=GpuTraceImport || m.value[3]==record.value[3]) &&
                ((event!=56 && event!=57) || (m.value[0]==record.value[0] && m.value[1]==record.value[1] && m.value[2]==record.value[2]))){pick=i;break;}
         }
         if(pick<NativeGpuTraceMetadata) {

@@ -52,7 +52,7 @@ static void dsp_step(void);
 #define SMEM_SIZE 0x200000u
 enum {kGlobal = 0x4000, kGlobalSize = 0x98000, kOther = 0x9c000, kPart = 0x100000, kPartSize = 0x80000, kRest = 0x180000,
       kTocPage = 0x1fc000};
-static uint8_t *smem;
+static uint8_t *smem, *smem_mapping;
 static void w32(uint32_t at, uint32_t v) {memcpy(smem + at, &v, 4);}
 static void partition(uint32_t index, uint32_t offset, uint32_t size, uint16_t h0, uint16_t h1)
 {
@@ -63,9 +63,12 @@ static void partition(uint32_t index, uint32_t offset, uint32_t size, uint16_t h
 }
 static void make_smem(void)
 {
-    if (smem) munmap(smem, SMEM_SIZE);
-    smem = mmap(0, SMEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    CHECK(smem != MAP_FAILED && !((uintptr_t)smem & 0x3fff));
+    if (smem_mapping) munmap(smem_mapping, SMEM_SIZE + 0x4000);
+    smem_mapping = mmap(0, SMEM_SIZE + 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(smem_mapping != MAP_FAILED);
+    /* Keep the simulated 16 KiB guard pages aligned on hosts with 4 KiB pages too. */
+    smem = (uint8_t *)(((uintptr_t)smem_mapping + 0x3fff) & ~(uintptr_t)0x3fff);
+    CHECK(!((uintptr_t)smem & 0x3fff));
     memset(smem, 0, SMEM_SIZE);
     const uint32_t toc = SMEM_SIZE - 0x1000;
     w32(toc, sc.toc_bad ? 0 : 0x434f5424u); w32(toc + 4, 1); w32(toc + 8, 5);
@@ -861,7 +864,7 @@ int main(int argc, char **argv)
         release_all();
         printf("  %-28s ok\n", "handover before ready");
     }
-    munmap(smem, SMEM_SIZE);
+    munmap(smem_mapping, SMEM_SIZE + 0x4000);
     free(region_dtb); free(region_adsp); free(volume);
     for (int i = 0; i < 2; ++i) {free(expect_meta[i]); free(expect_region[i]);}
     printf("PASS adsp core: bring-up, run time, IPC router and %u failure paths: %u checks\n", 26u, checks);

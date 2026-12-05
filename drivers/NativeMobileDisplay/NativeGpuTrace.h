@@ -19,7 +19,8 @@ enum {
     GpuTraceCommand=30, GpuTraceSurface=31, GpuTraceEvent=32,
     GpuTraceAttachment=33, GpuTraceAttachmentFormat=34, GpuTraceTexture=35,
     GpuTracePass=36, GpuTraceGmem=37, GpuTraceVkSubmit=38, GpuTraceRuntime=39,
-    GpuTracePixel=40, GpuTraceDropped=41
+    GpuTraceTurnipPass=36, GpuTraceTurnipGmemSide=37, GpuTraceTurnipAttachment=44,
+    GpuTracePixel=40, GpuTraceDropped=41, GpuTraceThread=63, GpuTraceProblem=65
 };
 struct NativeGpuTraceRecord {
     uint64_t sequence,us;

@@ -59,8 +59,8 @@
  *   ceiling: 342 MHz in the first round (no level above it was ever run under XNU); an explicit pagani-gpu-dcvs-max lifts
  *       it (still under the 734 MHz ACD-off ceiling);
  *   thermal: any GPU sensor at 70 C or more, or no usable reading (Sm8750Thermal zone Unknown), holds the GPU at 160 MHz
- *       until every sensor is below 60 C, and the ceiling comes back at once; the design's thermal loop above does not
- *       apply (nor its one-level up rule under pressure);
+ *       until every sensor is below 60 C, and the ceiling comes back at once; an explicit pagani-gpu-ttarget instead
+ *       selects the thermal loop above, including its one-level up rule under pressure;
  *   votes: bw carries the bus level alone (no 0xFFFF0000), and a vote the GMU does not acknowledge ends the frequency
  *       changes for the boot (the GPU stays at the level it last acknowledged, also for the next GMU start).
  * pagani-gpu-maxlevel=n (A830DcvsConfig::maxLevel, both profiles; in the annibale profile S0 then hands over the whole DT
@@ -107,7 +107,8 @@ struct A830DcvsConfig {
     uint32_t acdOffMaxKhz=734000;
     uint32_t sustainKhz=734000;         /* the highest level a burst reaches; 0 = none (every level at once) */
     uint16_t sustainWindows=12;         /* saturated windows in a row at that level or above for one level more */
-    /* thermal loop of the design profile (4.16) */
+    /* thermal loop (4.16); explicit ttarget also selects it in the annibale profile */
+    bool thermalTargetGiven=false;     /* pagani-gpu-ttarget was on the command line */
     int32_t thermalTargetDeci=950;      /* pagani-gpu-ttarget (whole C on the command line, x 10 here) */
     int32_t thermalBandDeci=50;         /* up only this far below the target; thermal pressure from here up */
     uint32_t thermalTrendMs=500;        /* trend window; one down step at most per window */
@@ -201,8 +202,8 @@ private:
     uint8_t fixedLevel() const;
     void updateWakeTargets();
     void sampleThermal(uint64_t now);
-    void thermalLoop(uint64_t now);     /* the design profile's closed loop (4.16) */
-    bool thermalPressure() const;       /* design: filtered temperature at or above target - band */
+    void thermalLoop(uint64_t now);     /* closed loop (4.16) */
+    bool thermalPressure() const;       /* filtered temperature at or above target - band */
     void publishThermal(bool active);   /* the word adreno830_thermal_state() reads */
     void sampleTouch(uint64_t now);
     void periodic(uint64_t now);

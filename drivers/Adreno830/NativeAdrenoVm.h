@@ -4,7 +4,7 @@
 #include "NativeAdrenoSmmuContext.h"
 #include "NativeAdrenoHandleIndex.h"
 struct NativeAdrenoVmRegion {
-    NativeAdrenoMemory *tables;
+    NativeAdrenoTablePages *tables;
     ArmSmmu4KLiveArena *arena;
     ArmSmmu4KLiveState *state;
 };

@@ -292,6 +292,26 @@ int main(void)
         assert(!boot_progress_gpu_band(&y0, &y1) && y0 == 1 && y1 == 1);   // no band: the presenter copies whole frames
         __atomic_store_n(&overlay_hidden, 0, __ATOMIC_RELAXED);
     }
+    // A blank swap or PM-off clears old diagnostics and keeps background polls from drawing them again.
+    {
+        boot_progress_display_power(0);
+        for (unsigned y = 0; y < height; y++)
+            for (unsigned x = 0; x < width; x++) assert(((uint32_t *)framebuffer)[y * stride + x] == 0xff000000);
+        static uint32_t dark[PITCH * H];
+        memcpy(dark, (void *)framebuffer, sizeof(dark));
+        status_paint(4, "asleep");
+        glyph_pixels('X', 0, 0, 0xffffffff);
+        boot_progress_peripheral_frame();
+        poll(NULL, NULL);
+        assert(!memcmp(dark, (void *)framebuffer, sizeof(dark)));
+        unsigned y0 = 1, y1 = 1;
+        assert(!boot_progress_gpu_band(&y0, &y1));
+        boot_progress_display_power(1);
+        assert(status_dirty);
+        glyph_pixels('X', 0, 0, 0xffffffff);
+        assert(memcmp(dark, (void *)framebuffer, sizeof(dark)));
+        boot_progress_display_power(0);
+    }
     boot_progress_kernel_exception(0x96000010, 0xfffffff007345678, 0x12345000);
     assert(fault_valid && fault_esr == 0x96000010 && fault_far == 0x12345000);
     console_smp = 1; console_lock = 1; // A stopped console owner cannot block panic.
@@ -310,7 +330,7 @@ int main(void)
     boot_progress_putc('X'); boot_progress_stage("must not overwrite panic");
     boot_progress_root("must not replace root state", NULL, 1); poll(NULL, NULL);
     assert(scheduled == before_scheduled && stage_count == before_stages && root_sequence == 1);
-    assert(poll_count == 2 && armcpu_timer_interrupts == 7);
+    assert(poll_count == 3 && armcpu_timer_interrupts == 7);
     uintptr_t before_framebuffer = framebuffer;
     boot_progress_bind(4, W, H, PITCH * 4, 32);
     assert(framebuffer == before_framebuffer);
@@ -794,7 +814,7 @@ int main(void)
         unsigned y0 = 0, y1 = 0;
         const unsigned cpu_top = PAGANI_CPU_ROW * LINE, low_top = PAGANI_CPU_ROW_LOW * LINE, gpu_top = PAGANI_GPU_TOP_ROW * LINE;
         const unsigned bit14 = 1U << (PAGANI_CPU_ROW - PAGANI_GPU_TOP_ROW), bit19 = 1U << (PAGANI_CPU_ROW_LOW - PAGANI_GPU_TOP_ROW);
-        assert(PAGANI_CPU_ROW == 14 && PAGANI_CPU_ROW_LOW == 19 && STATUS_ROWS == 10 && (PAGANI_CPU_ROW_LOW + 1) * LINE == H);
+        assert(PAGANI_CPU_ROW == 14 && PAGANI_CPU_ROW_LOW == 19 && STATUS_ROWS == 13 && (PAGANI_CPU_ROW_LOW + 1) * LINE == H);
         assert(!boot_progress_gpu_band(&y0, &y1));
         uint32_t *before = malloc(PITCH * H * sizeof(uint32_t));
         assert(before);
@@ -892,6 +912,57 @@ int main(void)
         early_boot_progress_init(&args);
         assert(cpu_row == 0 && cpu_seq == 0 && cpu_drawn_seq == 0 && cpu_status[0] == 0);
         free(before);
+    }
+    // I/O rows survive handoff, follow DPU rows, stop painting during sleep, and leave panic ownership alone.
+    {
+        enum { IO_H = 23 * LINE };
+        uint32_t *pixels = calloc(PITCH * IO_H + 2 * GUARD, sizeof(uint32_t));
+        assert(pixels);
+        for (unsigned i = 0; i < GUARD; ++i) pixels[i] = pixels[GUARD + PITCH * IO_H + i] = 0x12345678;
+        boot_args io_args = args;
+        io_args.Video.v_baseAddr = (uintptr_t)(pixels + GUARD);
+        io_args.Video.v_height = IO_H;
+        early_boot_progress_init(&io_args);
+        early_boot_progress_vm_ready();
+        boot_progress_io_row(PAGANI_IO_WIFI, "WIFI s603 e0 fw1 net1 mac7 irq25");
+        boot_progress_io_row(PAGANI_IO_USB, "USB s13 d0 irq4 c1 ds0 fs0");
+        boot_progress_io_row(PAGANI_IO_LOG, "LOG RAM only; UFS off");
+        assert(io_count == 3 && io_seq == 3);
+        assert(boot_progress_display_handoff());
+        unsigned y0, y1;
+        assert(boot_progress_gpu_band(&y0, &y1) && y1 == 18 * LINE);
+        poll(NULL, NULL);
+        assert(io_drawn_seq == 3 && !strcmp(status_shown[5], io_status[0]));
+        boot_progress_io_row(PAGANI_IO_LOG, "LOG RAM only; UFS off");
+        boot_progress_io_row(PAGANI_IO_ROWS, "invalid");
+        assert(io_seq == 3);
+        char longer[100]; memset(longer, 'L', 99); longer[99] = 0; longer[2] = 1;
+        boot_progress_io_row(PAGANI_IO_LOG, longer);
+        assert(strlen(io_status[2]) == 65 && io_status[2][2] == ' ');
+        static const char dpu[PAGANI_DPU_ROWS][PAGANI_GPU_ROW_BYTES] = {"A", "B", "C", "D", "E"};
+        boot_progress_dpu_rows(dpu, PAGANI_DPU_ROWS);
+        poll(NULL, NULL);
+        assert(boot_progress_gpu_band(&y0, &y1) && y1 == IO_H);
+        assert(!strcmp(status_shown[10], io_status[0]) && !strcmp(status_shown[12], io_status[2]));
+        boot_progress_display_power(0);
+        boot_progress_io_row(PAGANI_IO_USB, "USB s-4 d0 irq0 c-1 ds0 fs0");
+        poll(NULL, NULL);
+        for (unsigned y = 0; y < IO_H; ++y)
+            for (unsigned x = 0; x < W; ++x) assert(pixels[GUARD + y * PITCH + x] == 0xff000000);
+        boot_progress_display_power(1);
+        poll(NULL, NULL);
+        assert(!strcmp(status_shown[11], io_status[1]));
+        boot_progress_io_row(PAGANI_IO_LOG, NULL);
+        assert(io_count == 2);
+        poll(NULL, NULL);
+        assert(!(status_owned & (1u << 12)));
+        panic_for_test("I/O status panic");
+        unsigned sequence = io_seq;
+        boot_progress_io_row(PAGANI_IO_USB, "ignore");
+        assert(io_seq == sequence);
+        for (unsigned i = 0; i < GUARD; ++i) assert(pixels[i] == 0x12345678 && pixels[GUARD + PITCH * IO_H + i] == 0x12345678);
+        early_boot_progress_init(&args);
+        free(pixels);
     }
     // pagani-reset-seq=0x100: when the reset paths start, the probe's answers become a stage line (the screen's history and an S
     // record in the persistent log).

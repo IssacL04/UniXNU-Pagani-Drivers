@@ -53,6 +53,7 @@ extern "C" __attribute__((weak)) void pagani_speaker_start(void) {}
 // The Wi-Fi (drivers/PaganiWifi, appended to the Adreno830 archive) replaces this default the same way. It reads its own boot
 // argument pagani-wifi (absent: off) and returns at once; its own kernel thread does the rest.
 extern "C" __attribute__((weak)) void pagani_wifi_start(void) {}
+extern "C" __attribute__((weak)) void pagani_usb_start(void) {}
 // The Bluetooth (drivers/PaganiBt, appended to the Adreno830 archive) replaces this default the same way. It reads its own boot argument
 // pagani-bt (absent: off) and returns at once; its own kernel thread does the rest and ends.
 extern "C" __attribute__((weak)) void pagani_bt_start(void) {}
@@ -235,7 +236,11 @@ void native_legacy_gpu_fallback_observed(int status) {
 }
 void native_keyevents_open_refused(void) {progress("key state open refused",0);}
 bool native_aks_state_enabled(void) {return ephemeralState;}
-uint32_t native_aks_lock_state(void) {return 0;}
+uint32_t native_aks_lock_state(void) {
+    uint32_t state=0;
+    PE_parse_boot_argn("sheng-aks-sls",&state,sizeof state);
+    return ephemeralState && state==3 ? 3 : 0;
+}
 void native_aks_call(uint32_t selector,int32_t result) {++aksCalls;if(result)progress("key operation unavailable",selector);}
 void native_aks_opened(void) {++aksOpens;}
 }
@@ -349,6 +354,7 @@ extern "C" void native_legacy_display_late_probe(void) {
     // The Wi-Fi after the ADSP, battery and haptics starts (its RPMh, QMP and GCC vote uses then follow theirs at boot); asynchronous,
     // never blocks the display.
     pagani_wifi_start();
+    pagani_usb_start();
     // The Bluetooth after the Wi-Fi: both vote the same rails on DRV-2, the same values, never a disable; asynchronous, never blocks the display.
     pagani_bt_start();
     // The camera after the Bluetooth: its rails are its own, its ARC votes never touch mx; asynchronous, never blocks the display.

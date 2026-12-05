@@ -75,8 +75,11 @@ static unsigned stage_count, panic_state, panic_limit, panic_clipped;
 // pagani-overlay=0: no diagnostic text on the screen (the status band, the GPU, FPS, CPU and peripheral rows, the boot text); the
 // ramoops log keeps all of it, the boot logo and a panic screen still show. Default 1. The text covered the top-left corner of the
 // iOS UI (back buttons, the status bar) on the phone layout (the user, 2026-10-30).
-static unsigned overlay_hidden;
-static int overlay_off(void) { return __atomic_load_n(&overlay_hidden, __ATOMIC_RELAXED) && !panic_state; }
+static unsigned overlay_hidden, display_asleep;
+static int overlay_off(void) {
+    return (__atomic_load_n(&overlay_hidden, __ATOMIC_RELAXED) ||
+            __atomic_load_n(&display_asleep, __ATOMIC_ACQUIRE)) && !panic_state;
+}
 static uint64_t root_sequence, root_value, root_tick, fault_esr, fault_pc, fault_far, fault_psr;
 static int fault_valid;
 char boot_progress_panic_text[2048];
@@ -93,16 +96,19 @@ static int peripheral_overlay, platform_overlay;
 // pagani-fps=1) and the SLOW row above it (text row 8) are kept the same way by fps_status/fps_shown/fps_owned and
 // slow_status/slow_shown/slow_owned further down. The CPU row (boot_progress_cpu_row, PaganiArmCpu pagani-cpufreq) is kept the same way in
 // cpu_status (cpu_row: one is stored) on row 14, or on row 19 below the display probe rows while those are shown; status_shown covers 10-19.
-enum { STATUS_TOP = PAGANI_GPU_TOP_ROW, STATUS_ROWS = PAGANI_CPU_ROW_LOW + 1 - PAGANI_GPU_TOP_ROW };
+enum { STATUS_TOP = PAGANI_GPU_TOP_ROW, STATUS_ROWS = PAGANI_IO_ROW_LOW + PAGANI_IO_ROWS - PAGANI_GPU_TOP_ROW };
 _Static_assert(PAGANI_GPU_TOP_ROW + PAGANI_GPU_ROWS <= PAGANI_DPU_TOP_ROW, "GPU and display probe rows do not overlap");
 _Static_assert(PAGANI_CPU_ROW == PAGANI_DPU_TOP_ROW && PAGANI_CPU_ROW_LOW == PAGANI_DPU_TOP_ROW + PAGANI_DPU_ROWS && STATUS_ROWS <= 32 &&
                PAGANI_CPU_ROW_WIDTH < PAGANI_GPU_ROW_BYTES, "the CPU row takes row 14, or the row below the display probe rows");
 static char gpu_status[PAGANI_GPU_ROWS][PAGANI_GPU_ROW_BYTES];
 static char dpu_status[PAGANI_DPU_ROWS][PAGANI_GPU_ROW_BYTES];
 static char cpu_status[PAGANI_GPU_ROW_BYTES];
+static char io_status[PAGANI_IO_ROWS][PAGANI_GPU_ROW_BYTES];
 static char status_shown[STATUS_ROWS][PAGANI_GPU_ROW_BYTES];
 static unsigned gpu_count, dpu_count, cpu_row, status_owned;
 static uint32_t gpu_seq, gpu_drawn_seq, dpu_seq, dpu_drawn_seq, cpu_seq, cpu_drawn_seq;
+static unsigned io_count;
+static uint32_t io_seq, io_drawn_seq;
 static int status_dirty;
 // Frames the display path presented (boot_progress_display_frames), printed by the panic screen.
 static uint64_t display_frames;
@@ -282,12 +288,14 @@ static unsigned cpu_row_at(unsigned dpu)
 static int status_band(unsigned *top, unsigned *bottom)
 {
     // pagani-overlay=0: no band at all, so the display path copies whole frames (the presenter skips the band it reports).
-    if (__atomic_load_n(&overlay_hidden, __ATOMIC_RELAXED)) return 0;
+    if (overlay_off()) return 0;
     unsigned gpu = __atomic_load_n(&gpu_count, __ATOMIC_ACQUIRE), dpu = __atomic_load_n(&dpu_count, __ATOMIC_ACQUIRE);
     unsigned fps = __atomic_load_n(&fps_row, __ATOMIC_ACQUIRE), cpu = __atomic_load_n(&cpu_row, __ATOMIC_ACQUIRE);
-    if (!gpu && !dpu && !fps && !cpu) return 0;
+    unsigned io = __atomic_load_n(&io_count, __ATOMIC_ACQUIRE);
+    if (!gpu && !dpu && !fps && !cpu && !io) return 0;
     *top = fps ? PAGANI_SLOW_ROW : gpu ? PAGANI_GPU_TOP_ROW : PAGANI_DPU_TOP_ROW;
     *bottom = cpu ? cpu_row_at(dpu) + 1 : dpu ? PAGANI_DPU_TOP_ROW + dpu : gpu ? PAGANI_GPU_TOP_ROW + gpu : PAGANI_FPS_ROW + 1;
+    if (io) *bottom = cpu_row_at(dpu) + 1 + io;
     return 1;
 }
 
@@ -429,6 +437,30 @@ void boot_progress_display_failed(void)
     uint64_t flags = irq_save();
     if (flags == UINT64_MAX) return;
     if (!panic_state) display_owned = 0;
+    irq_restore(flags);
+}
+
+void boot_progress_display_power(unsigned on)
+{
+    if (__atomic_load_n(&display_asleep, __ATOMIC_ACQUIRE) == !on) return;
+    uint64_t flags;
+    while ((flags = irq_save()) == UINT64_MAX) {
+        if (__atomic_load_n(&panic_cpu, __ATOMIC_ACQUIRE)) return;
+#ifndef BOOT_PROGRESS_TEST
+        __asm__ volatile("yield" ::: "memory");
+#endif
+    }
+    if (!panic_state && display_asleep != !on) {
+        __atomic_store_n(&display_asleep, !on, __ATOMIC_RELEASE);
+        status_dirty = 1;
+        if (!on && framebuffer) {
+            for (unsigned y = 0; y < height; y++) {
+                volatile uint32_t *pixels = (volatile uint32_t *)framebuffer + y * stride;
+                for (unsigned x = 0; x < width; x++) pixels[x] = 0xff000000;
+            }
+        }
+        barrier();
+    }
     irq_restore(flags);
 }
 
@@ -631,7 +663,7 @@ void boot_progress_peripheral_frame(void)
     if (!platform && !__atomic_load_n(&peripheral_overlay, __ATOMIC_ACQUIRE)) return;
     uint64_t flags = irq_save();
     if (flags == UINT64_MAX) return;
-    if (!display_owned || panic_state || busy || !framebuffer) { irq_restore(flags); return; }
+    if (!display_owned || panic_state || busy || !framebuffer || overlay_off()) { irq_restore(flags); return; }
     char line[80];
     // Rows 4-8; the SLOW row (pagani-fps=1) keeps row 8, so the fifth peripheral row is not shown then.
     unsigned rows = platform ? 2U : PAGANI_PERIPHERALS;
@@ -677,15 +709,16 @@ static int status_same(const char *a, const char *b)
     return a[i] == b[i];
 }
 
-// Text rows 8-19 as the SLOW, FPS, GPU, display probe and CPU rows want them: rows of the band get their text (blank between the sets),
+// Text rows 8-22 as the SLOW, FPS, GPU, display probe, CPU and I/O rows want them: rows of the band get their text (blank between the sets),
 // rows that left the band are cleared once and handed back to the presentation path.
 static void status_draw(void)
 {
-    if (panic_state || panic_other_cpu() || !framebuffer) return;
+    if (panic_state || panic_other_cpu() || !framebuffer || overlay_off()) return;
     uint32_t gseq = __atomic_load_n(&gpu_seq, __ATOMIC_ACQUIRE), dseq = __atomic_load_n(&dpu_seq, __ATOMIC_ACQUIRE);
     uint32_t cseq = __atomic_load_n(&cpu_seq, __ATOMIC_ACQUIRE);
+    uint32_t iseq = __atomic_load_n(&io_seq, __ATOMIC_ACQUIRE);
     unsigned fps = __atomic_load_n(&fps_row, __ATOMIC_ACQUIRE);
-    if (gseq == gpu_drawn_seq && dseq == dpu_drawn_seq && cseq == cpu_drawn_seq && fps_seq == fps_drawn_seq && !status_dirty &&
+    if (gseq == gpu_drawn_seq && dseq == dpu_drawn_seq && cseq == cpu_drawn_seq && iseq == io_drawn_seq && fps_seq == fps_drawn_seq && !status_dirty &&
         fps_owned == fps && slow_owned == fps) return;
     unsigned top = 0, bottom = 0;
     int band = status_band(&top, &bottom);
@@ -721,6 +754,8 @@ static void status_draw(void)
             text = dpu_status[text_row - PAGANI_DPU_TOP_ROW];
         else if (cpu_row && text_row == cpu_row_at(dpu_count))
             text = cpu_status;
+        else if (text_row > cpu_row_at(dpu_count) && text_row <= cpu_row_at(dpu_count) + io_count)
+            text = io_status[text_row - cpu_row_at(dpu_count) - 1];
         else if (band && text_row >= top && text_row < bottom)
             text = "";
         unsigned bit = 1U << r;
@@ -733,7 +768,7 @@ static void status_draw(void)
         copy_line(status_shown[r], PAGANI_GPU_ROW_BYTES, text);
         status_owned |= bit;
     }
-    gpu_drawn_seq = gseq; dpu_drawn_seq = dseq; cpu_drawn_seq = cseq; fps_drawn_seq = fps_seq; status_dirty = 0;
+    gpu_drawn_seq = gseq; dpu_drawn_seq = dseq; cpu_drawn_seq = cseq; io_drawn_seq = iseq; fps_drawn_seq = fps_seq; status_dirty = 0;
 }
 
 // Stores rows for status_draw. A skipped update is never drawn (the callers publish only on change), so this waits for the bounded
@@ -788,6 +823,28 @@ void boot_progress_cpu_row(const char *text)
         copy_line(cpu_status, sizeof(cpu_status), line);
         __atomic_store_n(&cpu_row, shown, __ATOMIC_RELEASE);
         __atomic_store_n(&cpu_seq, cpu_seq + 1, __ATOMIC_RELEASE);
+    }
+    irq_restore(flags);
+}
+
+void boot_progress_io_row(unsigned device, const char *text)
+{
+    if (device >= PAGANI_IO_ROWS) return;
+    char line[PAGANI_GPU_ROW_BYTES];
+    copy_line(line, PAGANI_CPU_ROW_WIDTH + 1, text);
+    uint64_t flags;
+    while ((flags = irq_save()) == UINT64_MAX) {
+        if (__atomic_load_n(&panic_cpu, __ATOMIC_ACQUIRE)) return;
+#ifndef BOOT_PROGRESS_TEST
+        __asm__ volatile("yield" ::: "memory");
+#endif
+    }
+    if (!panic_state && !busy && !status_same(io_status[device], line)) {
+        copy_line(io_status[device], sizeof(io_status[device]), line);
+        unsigned count = PAGANI_IO_ROWS;
+        while (count && !io_status[count - 1][0]) count--;
+        __atomic_store_n(&io_count, count, __ATOMIC_RELEASE);
+        __atomic_store_n(&io_seq, io_seq + 1, __ATOMIC_RELEASE);
     }
     irq_restore(flags);
 }
@@ -1055,13 +1112,15 @@ void early_boot_progress_init(boot_args *args)
     display_owned = 0; logo_visible = 0; panic_state = 0; stage_count = 0; root_sequence = 0; fault_valid = 0;
     poll_count = 0; display_value = 0;
     display_stage[0] = 0; exit_stage[0] = 0;
-    peripheral_overlay = 0; platform_overlay = 0;
+    peripheral_overlay = 0; platform_overlay = 0; display_asleep = 0;
     for (unsigned i = 0; i < PAGANI_PERIPHERALS; i++) peripheral_status[i][0] = 0;
     for (unsigned i = 0; i < PAGANI_GPU_ROWS; i++) gpu_status[i][0] = 0;
     for (unsigned i = 0; i < PAGANI_DPU_ROWS; i++) dpu_status[i][0] = 0;
     for (unsigned i = 0; i < STATUS_ROWS; i++) status_shown[i][0] = 0;
     gpu_count = 0; dpu_count = 0; status_owned = 0; gpu_seq = 0; gpu_drawn_seq = 0; dpu_seq = 0; dpu_drawn_seq = 0;
     cpu_status[0] = 0; cpu_row = 0; cpu_seq = 0; cpu_drawn_seq = 0;
+    for (unsigned i = 0; i < PAGANI_IO_ROWS; i++) io_status[i][0] = 0;
+    io_count = 0; io_seq = 0; io_drawn_seq = 0;
     status_dirty = 0; display_frames = 0;
     // The frame-rate state; the ring's slots stay (a slot passes only for the frame number that wrote it).
     fps_mode = 0; fps_row = 0; fps_owned = 0; fps_seq = 0; fps_drawn_seq = 0; fps_scanned = 0;

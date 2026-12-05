@@ -46,7 +46,7 @@
 // PMIC's reset. So while it is down (PaganiInput's pagani_input_power_held) the wire stays idle: one round goes out for what led to the press,
 // then none until the key comes up, and an export's next piece is refused (-9) and starts over. The reset comes seconds after the press.
 // PaganiPanel's register probe holds the writer the same way around a read that may hang (PanelProbe.h, pagani_panel_probe_quiet), and so do
-// PaganiBattery's USB probe, PaganiBt, PaganiCamera, PaganiSpeaker, PaganiAdsp and PaganiWifi's stretches: a word of bits, one each, held while it is not 0. The statistics
+// PaganiBattery's USB probe, PaganiBt, PaganiCamera, PaganiSpeaker, PaganiAdsp, PaganiWifi and PaganiUsb's stretches: a word of bits, one each, held while it is not 0. The statistics
 // line's key presses count those holds too.
 // What it does not cover: a reset no code sees coming that gives no sign first (a watchdog bite, a firmware reset) can land on a write.
 #ifndef PAGANI_UFS_LOG_H

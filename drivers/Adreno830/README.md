@@ -89,11 +89,13 @@ overlay then ends with `p1` or `p0` (left out only when a 64-66 character row ha
     slice) and the scratch read-back, V4/V9 run as usual, and the DCVS thread retires completed jobs once a second;
   - the DCVS stays at or below 342 MHz; `pagani-gpu-dcvs-max=<MHz>` lifts the cap (at most 734 MHz while ACD is off). Any
     GPU sensor at 70 C or more, or no usable reading, holds 160 MHz until all are below 60 C; a vote the GMU does not
-    acknowledge ends the frequency changes for the boot.
+    acknowledge ends the frequency changes for the boot. An explicit `pagani-gpu-ttarget=<C>` selects the closed thermal
+    loop of ARCHITECTURE 4.16 while retaining the annibale startup, bandwidth votes and failed-vote behavior. Without that
+    argument the 70/60 C rule stays.
   - two performance switches, both 0 (the first round) by default: `pagani-gpu-maxlevel=<n>` (0-16) hands the GMU the
     design's whole DT level table (the first vote still the 160 MHz `{1, 1, 2}`, the DDR rows still annibale's x = 0) and
     makes GMU level n the DCVS ceiling (beyond the table: its top; at most 734 MHz while ACD is off, an explicit
-    `pagani-gpu-dcvs-max` lowers it, the 70/60 C rule stays); `pagani-gpu-irq=1` attaches GPU interrupt 332 in S8 with only
+    `pagani-gpu-dcvs-max` lowers it, the selected thermal rule stays); `pagani-gpu-irq=1` attaches GPU interrupt 332 in S8 with only
     the ring fence interrupt unmasked, so fence waits wake on it instead of their 16 ms slice; a refused attach or a fence
     interrupt that never arrives falls back to the polled fences for the boot, never an S8 failure. The RUN row then ends
     with `m<n>` and `i1` (`i0`: given but polled).
@@ -122,6 +124,8 @@ CP_INIT on the 13T: only 0 exists in this build, and any other value stops S0 (s
   while developing: `python3 scripts/build-adreno830.py --tree <UniXNU tree> --out <dir> --only <source>`.
 - Host tests: `python3 tests/run-host-tests.py [names]` (clang -Wall -Wextra -Werror with ASan/UBSan over the host doubles;
   `--firmware <dir>` adds the gen80000 pins).
+- `--unixnu <tree>` resolves kit sources and headers after repository integration. Register tests use the checked-in
+  `tests/fixtures/regs` exports from Mesa `85fda3b`; real firmware tests use the board's `--pins`, as S0 does.
 - Board inputs and the board glue are checked in the device repository (`scripts/test-gpu-inputs.py`).
 
 Firmware (`gen80000_gmu.bin`, `_sqe.fw`, `_aqe.fw`, `_zap.mbn`) is never committed: the device build embeds the local copies

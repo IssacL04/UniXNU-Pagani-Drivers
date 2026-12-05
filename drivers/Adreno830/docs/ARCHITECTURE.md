@@ -59,7 +59,7 @@ GPL 代码（Linux、KGSL、annibale 内核）只用来学习寄存器、取值�
 | `docs/inputs/power-gmu/A830PowerGmuRegs.h` | 电源、时钟、GMU、HFI、RSCC、CX_MISC 的地址与取值（已用 clang 编译并做过静态断言） |
 | `docs/inputs/power-gmu/gmufw.py`、`pwrlevels.py` | `gen80000_gmu.bin` 块解析、DT 档位表解析 |
 | `docs/inputs/perf/a830_perf_regs.h` | 中断、忙计数、LLCC、DPU、档位与带宽表常量 |
-| `docs/inputs/regs/a8xx_regs.txt`、`a8xx_gmu_regs.txt` | 由 Mesa 寄存器 XML（MIT）导出的 A8xx dword 偏移表 |
+| `tests/fixtures/regs/a8xx_regs.txt`、`a8xx_gmu_regs.txt` | 由 Mesa `85fda3b` 寄存器 XML（MIT）导出的 A8xx dword 偏移表 |
 | `docs/inputs/userspace/patches/*` | 用户态补丁：构建脚本、Turnip a8xx 回移、darwin 后端、AdrenoMetal 插件、hostsim A830 设备信息 |
 | `docs/inputs/userspace/build-userspace-a830.sh`、`prime-list-21H461.txt` | 用户态构建步骤、21H461 预热列表（161 项） |
 
@@ -1008,6 +1008,8 @@ GMEM 12 MiB（`K/adreno-gpulist.h:2975-2990`：`gmem_size=12*SZ_1M`、`uche_gmem
 - 风险：Gunyah 下 EL1 能否写 LLCC 广播寄存器（Linux HLOS 在同一位置直接写，推断可写）；失败只是少了加速。先只读 `TRP_STATUS` 看固件是否已激活其他切片（CPUSS 1、WRCACHE 31）。
 
 ### 4.16 DCVS 与带宽（S10 起，`A830Dcvs`）
+
+2026-11-07 IssacL04 集成：显式传入 `pagani-gpu-ttarget` 时，profile 1 也使用本节温控闭环，保留其启动顺序、纯 bus 投票和投票失败后停止调频的行为。参数缺省时仍用 70/60°C、160 MHz 规则。设备 Metal 候选选择 `pagani-gpu-maxlevel=9 pagani-gpu-dcvs-min=342 pagani-gpu-ttarget=85`，正常动态范围为 342 至 734 MHz，温控目标 85°C，回升温区不高于 80°C；105°C 紧急上限 389 MHz 不变。主机温度轨迹通过，持续发热和帧时间待本机验证。
 
 - **忙度来源（A8xx 变体）**：`POWER_COUNTER_XOCLK_0_H/L 0x3D7F284/0x3D7F280`，先读 H、再读 L、再读 H，H 变了重读 L；单位 19.2 MHz tick（4.7.8 已配置）。注意 sheng 在 A7xx 上用的 `0x1F840/0x1F841/0x1F844`（`SHENG/package/GpuPowerProbe.cpp:1596-1620`）在 A8xx 上是 AO 计数器，不能照搬。
 - **调度**：独立内核线程，S10 启动；由显示节拍每 2 个 TE 唤醒一次（120 Hz 下 16.7 ms），没有显示节拍时 16 ms 定时。

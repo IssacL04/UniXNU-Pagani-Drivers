@@ -290,13 +290,15 @@ static void checkSuccess()
     // rails: cnss2's order, mode 7 then the voltage then enable 1; S7I (already up at 1312 mV) gets the mode alone
     const char *order[] = {"ldof3", "ldof2", "ldob8", "smpd4", "smpf5", "smpg3"};
     const uint32_t mv[] = {1800, 1200, 2800, 876, 876, 1860};
-    CHECK(M.votes.size() == 19);
+    CHECK(M.votes.size() == 20);
     for (unsigned i = 0; i < 6; ++i) {
         CHECK(M.votes[3 * i].resource == order[i] && M.votes[3 * i].reg == 8 && M.votes[3 * i].value == 7);
         CHECK(M.votes[3 * i + 1].resource == order[i] && M.votes[3 * i + 1].reg == 0 && M.votes[3 * i + 1].value == mv[i]);
         CHECK(M.votes[3 * i + 2].resource == order[i] && M.votes[3 * i + 2].reg == 4 && M.votes[3 * i + 2].value == 1);
     }
     CHECK(M.votes[18].resource == "smpi7" && M.votes[18].reg == 8 && M.votes[18].value == 7);
+    CHECK(M.votes[19].resource == "rfclka1" && M.votes[19].reg == 4 && M.votes[19].value == 1);
+    CHECK(b.refClockRc == 0 && b.refClockAddress != 0);
     for (const Vote &v : M.votes) CHECK(!(v.reg == 4 && v.value == 0) && !(v.resource == "smpi7" && v.reg != 8));
     CHECK(b.rails[6].skipped == 1 && railOf(0x8ad)->mode == 7);
     for (const Vote &v : M.votes) for (const PhyRail &r : kPhyRails) CHECK(v.resource != r.resource);   // the PHY's LDOs: never voted
@@ -410,6 +412,10 @@ static void checkRailRules()
     railOf(0x8ad)->readable = false;
     b = fresh(2);
     CHECK(powerOn(b) == kErrRailRead && b.step == -kStepRails && b.error == kErrRailRead && M.votes.empty());
+    CHECK(b.rails[6].readRc == -19);
+    bool readErrorLogged = false;
+    for (const auto &line : M.log) if (line.find("ppid=0x8ad unread read_rc=-19") != std::string::npos) readErrorLogged = true;
+    CHECK(readErrorLogged);
     CHECK(firstWrite(kWinTlmm, pinNamed("wlan_en").gpio * kTlmmPinStride) == SIZE_MAX);
     // ... unless pagani-wifi-s7i=1
     reset();
@@ -480,6 +486,7 @@ static void checkFailures()
     struct Case {const char *name; void (*arrange)(); int step, error;};
     const Case cases[] = {
         {"rail", [] {M.rpmhFailOn = "smpd4";}, -kStepRails, kErrRail},
+        {"refclock", [] {M.rpmhFailOn = "rfclka1";}, -kStepRails, kErrRefClock},
         {"gdsc", [] {M.gdscStuck = true;}, -kStepGdsc, kErrGdsc},
         {"rcg", [] {M.rcgStuck = true;}, -kStepClocks, kErrRcg},
         {"lock", [] {M.lockBusy = true;}, -kStepClocks, kErrLock},
@@ -496,6 +503,7 @@ static void checkFailures()
         if (b.step != c.step || rc != c.error) std::fprintf(stderr, "case %s: step %d rc %d\n", c.name, b.step, rc);
         CHECK(b.step == c.step && rc == c.error && b.error == c.error);
         CHECK(!M.log.empty() && M.log.back().find("[wifi] FAIL") == 0);
+        if (!std::strcmp(c.name, "refclock")) CHECK(b.refClockRc == -110 && b.refClockAddress == 0);
         const Pin &wlanEn = pinNamed("wlan_en");
         if (c.step == -kStepRails) CHECK(firstWrite(kWinTlmm, wlanEn.gpio * kTlmmPinStride) == SIZE_MAX);   // nothing powered after it
         if (c.step == -kStepGdsc || c.step == -kStepClocks) CHECK(writesTo(kWinPhy) == 0 && writesTo(kWinParf) == 0);
@@ -584,7 +592,7 @@ static void checkHolds()
         std::string last;
         for (const std::string &line : M.log) if (line.find("[wifi] guard ") == 0) last = line;
         CHECK(last == std::string("[wifi] guard ") + h.name);
-        CHECK(M.log.back() == last || !std::strcmp(h.name, "wlan_en"));   // (the pins' line comes before the TCSR page)
+        CHECK(M.log.back() == last || M.log.back().find("[wifi] step done=") == 0 || !std::strcmp(h.name, "wlan_en")); // completed steps may follow the saved guard
     }
     // a vote that hangs: the same
     reset();

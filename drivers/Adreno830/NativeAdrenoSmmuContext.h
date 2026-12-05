@@ -67,7 +67,7 @@ struct NativeAdrenoSmmuBinding {
  * leaves the earlier state retained and marks this object unusable for further programming. The bank number, ASID and stream
  * slots are required inputs and are never guessed. No power, clock, reset or global SMMU setup is performed here. */
 class NativeAdrenoSmmuContext final {
-    NativeAdrenoMemory *tables_=nullptr;
+    NativeAdrenoTablePages *tables_=nullptr;
     ArmSmmu4KLiveArena arena_{};
     ArmSmmu4KLiveState state_{};
     ArmSmmu4KLiveVisibility visibility_{};
@@ -92,7 +92,7 @@ public:
      * output_bits: the context's output size, at most the SMMU's ID2.OAS (Linux uses OAS for stage 1). input_bits: the context's
      * input size (32..48, at most ID2.UBS, the stage-1 input bound the kit checks; T0SZ = 64 - input_bits), the aperture lies
      * below 2^input_bits. */
-    IOReturn prepare(NativeAdrenoMemory *tables,unsigned upper,uint64_t iova,size_t bytes,
+    IOReturn prepare(NativeAdrenoTablePages *tables,unsigned upper,uint64_t iova,size_t bytes,
         size_t leaf_budget,unsigned bank,unsigned asid,unsigned poll_budget,unsigned output_bits=40,unsigned input_bits=32);
     /* The TTBR1 guard of a lower context (CB0, ARCHITECTURE 4.5.4 step 9): the physical address of one zeroed, published,
      * 4 KiB-aligned table page below 2^output_bits. Only after prepare and before program; 0 keeps TTBR1 = 0 (CB2). */

@@ -1,4 +1,4 @@
-/* Starts the driver stack on the board and drives a station interface: scan on a timer and report what is heard. */
+/* Start the original cfg80211/mac80211 stack and the board's ath12k transport. */
 #include "lx_pci.h"
 #include "lx_plat.h"
 #include <net/mac80211.h>
@@ -6,11 +6,13 @@
 #include "debug.h"
 #include "nw_mhi.h"
 #include "nw_qrtr.h"
-#include "nw_mac80211.h"
+#include "nw_mainline.h"
 #include "nw_wifi.h"
-#include "nw_sta.h"
 #include "nw_board.h"
+#include "nw_events.h"
+#include "nw_control_endpoint.h"
 #include "pci.h"
+#include "dp_cmn.h"
 #include <linux/mhi.h>
 
 int ath12k_wifi7_pci_init(void);
@@ -19,13 +21,14 @@ int mhi_init_hook(void);
 extern unsigned int ath12k_debug_mask;
 
 struct nw_wifi_stats nw_wifi_stats;
-static void on_rx(struct ieee80211_hw *hw, struct sk_buff *skb) { (void)hw; nw_sta_rx(skb); }
-static void on_scan_done(struct ieee80211_hw *hw, bool aborted) { (void)hw; nw_sta_scan_done(aborted); }
-static void on_lost(void) { nw_sta_link_lost(); }
-static void on_eapol_status(bool acked) { nw_sta_eapol_status(acked); }
 static struct ieee80211_hw *g_hw;
-static void on_registered(struct ieee80211_hw *hw) { g_hw = hw; nw_sta_ready(hw); }
-static const struct nw_wifi_hooks hooks = { .registered = on_registered, .rx = on_rx, .scan_done = on_scan_done, .beacon_loss = on_lost, .eapol_status = on_eapol_status };
+void nw_wifi_hw_ready(struct ieee80211_hw *hw) { g_hw = hw; }
+int lx_init_cfg80211_init(void);
+int lx_init_ieee80211_init(void);
+void lx_exit_cfg80211_exit(void);
+void lx_exit_ieee80211_exit(void);
+static bool cfg_started, mac_started, pci_started, mhi_started, qrtr_started;
+extern const struct bus_type mhi_bus_type;
 
 /* The first time the MHI core reports the device's RAM dump state, the boot interface's registers say where the boot stopped. */
 static int has_text(const char *s, const char *w) {
@@ -115,6 +118,26 @@ void nw_wifi_tx_reasons(char *b, int n) {
   o += snprintf(b + o, n - o, "src"); for (int i = 0; i < HAL_WBM_REL_SRC_MODULE_MAX && o < n; i++) o += snprintf(b + o, n - o, " %u", st->tx_wbm_rel_source[i]);
   if (o < n) o += snprintf(b + o, n - o, " fw"); for (int i = 0; i < MAX_FW_TX_STATUS && o < n; i++) o += snprintf(b + o, n - o, " %u", st->fw_tx_status[i]);
   if (o < n) o += snprintf(b + o, n - o, " tqm"); for (int i = 0; i < MAX_TQM_RELEASE_REASON && o < n; i++) o += snprintf(b + o, n - o, " %u", st->tqm_rel_reason[i]); }
+void nw_wifi_link_state(char *text, int size) {
+  struct nw_wifi_status state; nw_wifi_status_get(&state);
+  text[0] = 0;
+  if (!g_hw || state.state != NW_STA_UP) return;
+  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);
+  struct ath12k_dp_link_peer_rate_info info = {};
+  ath12k_dp_link_peer_get_sta_rate_info_stats(ath12k_ab_to_dp(ar->ab), state.bssid, &info);
+  u32 rate = cfg80211_calculate_bitrate(&info.txrate);
+  nw_mainline_rate_update(state.bssid, rate);
+  if (info.rssi_comb) {
+    int signal = (s8)info.rssi_comb;
+    if (!test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT, ar->ab->wmi_ab.svc_map))
+      signal += ath12k_pdev_get_noise_floor(ar);
+    nw_mainline_signal_update(state.bssid, signal);
+  }
+  struct nw_wifi_status updated; nw_wifi_status_get(&updated);
+  snprintf(text, size, "freq %u rssi %d tx %u.%u Mbps flags %x mcs %u nss %u bw-code %u gi %u",
+           state.freq_mhz, updated.signal_dbm, rate / 10, rate % 10, info.txrate.flags, info.txrate.mcs,
+           info.txrate.nss, info.txrate.bw, info.txrate.he_gi);
+}
 /* Entries a ring holds for its consumer (dst: waiting for the host; src: free for the host to fill); -1 for a ring that was never set up. */
 static int ring_count(struct ath12k_base *ab, struct dp_srng *r, int dst) {
   if (!r->vaddr) return -1;
@@ -141,17 +164,18 @@ void nw_wifi_rx_state(char *b, int n) {
   if (o < n) o += snprintf(b + o, n - o, " err %u push", st->err_ring_pkts); for (int i = 0; i < 4 && o < n; i++) o += snprintf(b + o, n - o, " %u", st->hal_reo_error[i]);
   for (int i = 0; i < HAL_REO_ENTR_RING_RXDMA_ECODE_MAX && o < n; i++) if (st->rxdma_error[i]) o += snprintf(b + o, n - o, " dma%d=%u", i, st->rxdma_error[i]);
   for (int i = 0; i < HAL_REO_DEST_RING_ERROR_CODE_MAX && o < n; i++) if (st->reo_error[i]) o += snprintf(b + o, n - o, " reo%d=%u", i, st->reo_error[i]);
-  { struct hal_srng *s = &ab->hal.srng_list[dp->rx_refill_buf_ring.refill_buf_ring.ring_id]; spin_lock_bh(&s->lock);
-    int f = ath12k_hal_srng_src_num_free(ab, s, true); spin_unlock_bh(&s->lock); if (o < n) o += snprintf(b + o, n - o, "; refill free %d; waiting", f); }
+  { int f = ring_count(ab, &dp->rx_refill_buf_ring.refill_buf_ring, 0); if (o < n) o += snprintf(b + o, n - o, "; refill free %d; waiting", f); }
   for (int i = 0; i < 4 && o < n; i++) { if (!dp->reo_dst_ring[i].vaddr) continue; struct hal_srng *s = &ab->hal.srng_list[dp->reo_dst_ring[i].ring_id];
     spin_lock_bh(&s->lock); int w = ath12k_hal_srng_dst_num_free(ab, s, true); spin_unlock_bh(&s->lock); o += snprintf(b + o, n - o, " %d", w); }
   if (o < n) snprintf(b + o, n - o, "; queued %u, dropped %u", nw_rx_backlog(), nw_rx_dropped()); }
-/* The firmware's own transmit statistics (HTT extended stats): asked for on demand, every block of the answer is logged with its non-zero words. */
+/* The firmware's own statistics (HTT extended stats; 2 is the radio's receive side): asked for on demand, every block of the answer is
+ * logged with its non-zero words. */
 void nw_wifi_htt_stats(int type) {
   if (!g_hw) return;
   struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0); struct htt_ext_stats_cfg_params cfg = {};
   int r = ath12k_dp_tx_htt_h2t_ext_stats_req(ar, type, &cfg, (u64)ATH12K_HTT_STATS_MAGIC_VALUE << 32);
   lx_log(6, "wifi: firmware statistics %d requested: %d", type, r); }
+/* One line per run of non-zero words, "index=value", each line short enough for a board log that keeps about 100 characters of a line. */
 void nw_htt_ext_stats(struct ath12k_base *ab, struct sk_buff *skb) {
   (void)ab; const struct ath12k_htt_extd_stats_msg *m = (const void *)skb->data;
   if (skb->len < sizeof *m) return;
@@ -160,9 +184,14 @@ void nw_htt_ext_stats(struct ath12k_base *ab, struct sk_buff *skb) {
   const u8 *p = m->data, *end = m->data + len;
   while (p + 4 <= end) {
     u32 h = get_unaligned_le32(p); u16 tag = h & 0xfff, tl = (h >> 12) & 0xfff; p += 4; if (p + tl > end) break;
-    char b[240]; int o = snprintf(b, sizeof b, "wifi: firmware stats tag %u:", tag), any = 0;
-    for (unsigned i = 0; i + 4 <= tl && o < (int)sizeof b - 12; i += 4) { u32 v = get_unaligned_le32(p + i); if (v) { o += snprintf(b + o, sizeof b - o, " %u=%u", i / 4, v); any = 1; } }
-    if (any) lx_log(6, "%s", b);
+    char b[96]; int o = 0;
+    for (unsigned i = 0; i + 4 <= tl; i += 4) {
+      u32 v = get_unaligned_le32(p + i); if (!v) continue;
+      if (!o) o = snprintf(b, sizeof b, "wifi: fw stats t%u:", tag);
+      o += snprintf(b + o, sizeof b - o, " %u=%u", i / 4, v);
+      if (o > (int)sizeof b - 18) { lx_log(6, "%s", b); o = 0; }
+    }
+    if (o) lx_log(6, "%s", b);
     p += tl; } }
 static void log_tap(int level, const char *line) {
   static int done; (void)level;
@@ -193,27 +222,86 @@ void nw_board_mac(u8 *a) {
   }
   memcpy(a, made, 6); }
 
-void lx_irq_raise_all(void);
-static void irq_poll(void) { lx_irq_raise_all(); }
-/* What the peach entry has to do between dispatcher rounds, outside every work item (tools/peach.py defines it strong in the generated qmi.c:
- * the host's restart of the firmware after the cold-boot calibration, which waits for the power down and the boot). */
+void nw_wifi_irq_mode(int delivered) { lx_irq_polling(!delivered); }
+void nw_wifi_poll(void) { nw_mainline_poll(); nw_wifi_control_poll(); }
+void nw_wifi_irq_pending(uint32_t vectors) {
+  if (!nw_board) return;
+  while (vectors) {
+    unsigned bit = __builtin_ctz(vectors); vectors &= vectors - 1;
+    lx_irq_raise(nw_board->irq_base + bit);
+  }
+}
+unsigned nw_wifi_wait_ms(unsigned maximum) {
+  return nw_mainline_pending() || nw_wifi_control_pending() ? 0 : lx_next_wait_ms(maximum);
+}
+void nw_wifi_set_platform(const struct lx_platform *p) { lx_plat = p; }
 __attribute__((weak)) int nw_peach_step(void) { return 0; }
+__attribute__((weak)) int nw_board_option(const char *name, int fallback) { (void)name; return fallback; }
 int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) {
-  lx_plat = p; nw_board = b; ath12k_debug_mask = 0xffffffffu & ~(ATH12K_DBG_HTC | ATH12K_DBG_DATA | ATH12K_DBG_DP_TX | ATH12K_DBG_DP_RX);   /* not a line per frame */
-  lx_root_init(); lx_log_tap = log_tap; nw_qrtr_init(); nw_wifi_set_hooks(&hooks);
-  int r = mhi_init_hook(); if (r) return r;
-  r = nw_qrtr_mhi_register(); if (r) return r;
+  lx_plat = p; nw_board = b; ath12k_debug_mask = ATH12K_DBG_BOOT; /* RDDM notification drives the board's crash reader; packet debug stays off. */
+  nw_wifi_buffer_pool_configure(1024 * 1024);
+  lx_root_init(); lx_log_tap = log_tap; nw_qrtr_init();
+  int r = nw_mainline_init(); if (r) goto fail;
+  r = lx_init_cfg80211_init(); if (r) goto fail;
+  cfg_started = true;
+  r = lx_init_ieee80211_init(); if (r) goto fail;
+  mac_started = true;
+  r = mhi_init_hook(); if (r) goto fail;
+  mhi_started = true;
+  r = nw_qrtr_mhi_register(); if (r) goto fail;
+  qrtr_started = true;
   nw_wifi_stats.stage = 1;
   r = ath12k_wifi7_pci_init();
-  if (r) { nw_wifi_stats.last_err = r; lx_log(3, "wifi: driver start failed: %d", r); return r; }
-  nw_wifi_stats.stage = 2; return 0; }
+  if (r) goto fail;
+  pci_started = true; nw_wifi_stats.stage = 2; return 0;
+fail:
+  nw_wifi_stats.last_err = r; nw_wifi_stop(); lx_log(3, "wifi: driver start failed: %d", r); return r;
+}
+/* A counter line of any length as log lines of at most 80 characters after the prefix, broken at spaces (a board log keeps about
+ * 100 characters of a line). */
+static void log_counters(const char *prefix, const char *text) {
+  while (*text == ' ') text++;
+  while (*text) {
+    size_t n = strlen(text);
+    if (n > 80) { n = 80; while (n > 1 && text[n] != ' ') n--; }
+    lx_log(6, "%s %.*s", prefix, (int)n, text);
+    text += n; while (*text == ' ') text++;
+  }
+}
+/* Every 30 s while joined, when frames arrived since the last time: the driver's receive counters (frames per destination ring, error
+ * pushes by code, where reo0 counts frames that came without a reorder queue; then the free refill entries, the entries waiting and
+ * the frames dropped at the boundary). With the board's diagnostics on and at least 20000 frames in that time the firmware's receive
+ * statistics are asked for as well, at most once in two minutes; their answer is logged when it comes. */
+static void receive_report(void) {
+  static u64 next, next_firmware; static unsigned reported;
+  u64 now = lx_now_ms(); if (now < next) return;
+  next = now + 30000;
+  struct nw_wifi_status state; nw_wifi_status_get(&state);
+  unsigned frames = nw_wifi_stats.frames, moved = frames - reported; reported = frames;
+  if (state.state != NW_STA_UP || !moved) return;
+  char text[240]; nw_wifi_rx_state(text, sizeof text);
+  char *rings = strchr(text, ';'); if (rings) *rings++ = 0;
+  log_counters("wifi: rx", text); if (rings) log_counters("wifi: rx rings", rings);
+  if (nw_board && nw_board->diagnostics && moved >= 20000 && now >= next_firmware) { next_firmware = now + 120000; nw_wifi_htt_stats(2); }
+}
 /* Returns nonzero while traffic moves (frames arrived or frames wait to be sent): the board then calls again at once instead of sleeping.
  * lx_pump's own result is no guide, every handler is offered a look on each call. */
 int nw_wifi_step(void) {
-  static unsigned last_frames; irq_poll(); lx_pump(); nw_peach_step(); nw_sta_run(); wmi_stuck();
+  static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_peach_step(); nw_mainline_run(); wmi_stuck();
+  static u64 next_signal;
+  if (g_hw && lx_now_ms() >= next_signal) {
+    next_signal = lx_now_ms() + 1000;
+    char link[128]; nw_wifi_link_state(link, sizeof(link));
+    receive_report();
+  }
   const unsigned f = nw_wifi_stats.frames; const int moved = f != last_frames; last_frames = f;
-  return moved || nw_sta_tx_pending(); }
-void nw_wifi_stop(void) { ath12k_wifi7_pci_exit(); }
-
-/* The board's options for the peach entry (tools/peach.py): PaganiWifi defines this strong; a board without it keeps the defaults. */
-__attribute__((weak)) int nw_board_option(const char *name, int fallback) { (void)name; return fallback; }
+  return moved || nw_mainline_pending() || nw_wifi_control_pending() || lx_next_wait_ms(1000) == 0; }
+void nw_wifi_stop(void) {
+  nw_mainline_shutdown(); nw_wifi_control_shutdown();
+  if (pci_started) { ath12k_wifi7_pci_exit(); pci_started = false; }
+  if (qrtr_started) { nw_qrtr_mhi_unregister(); qrtr_started = false; }
+  if (mhi_started) { bus_unregister(&mhi_bus_type); mhi_started = false; }
+  if (mac_started) { lx_exit_ieee80211_exit(); mac_started = false; }
+  if (cfg_started) { lx_exit_cfg80211_exit(); cfg_started = false; }
+  g_hw = NULL; nw_wifi_buffer_pool_configure(0);
+}

@@ -16,13 +16,13 @@
   apple80211 the Apple80211 request layouts PaganiWifiNet.cpp answers with
   net        PaganiWifiNet.cpp itself against stub kernel headers (Test/net_stub.h) and a model of the module: Settings, request by request, as IO80211.framework
              of 21H461 sends it: the scan, a wrong key, the join, the link's events, a join from a joined network, a leave, the radio off
-  smmu       the endpoint's bypass stream through the Sm8750Platform kit's SmmuTakeover.h (the real header) next to the UFS stream
+  smmu       the endpoint's 32-bit IOVA tables and exact stream transition next to live UFS and USB streams
   rddm       the RAM dump reader against a synthetic BHIe table in a model of the DMA window (the link gone, an upload that never ends, tables and
              segments outside the window); its export is read back by the UFS log's own reader when 工具/gpu-test-loop is there
   loggate    which stack lines reach the boot log: the default as before the switch, level 7's bucket, the totals
   quiet      the kernel glue holds the UFS log's writer with its own bit of pagani_panel_probe_quiet (the word is shared bit by bit), and every stage's
              stretch is in place: the host model of WifiBringup.cpp cannot see PaganiWifi.cpp
-  stack      with Ath12kWifi/deps (tools/fetch-sources.sh): Ath12kWifi/tools/sta-sim.sh, the station code against a fake access point (leave, join from a
+  stack      with Ath12kWifi/deps (tools/fetch-sources.sh): the production mainline runtime and original supplicant against a fake access point (leave, join from a
              joined network, a wrong key), and Ath12kWifi/tools/peach-sim.sh, the whole stack under ASan against the simulated device,
              the peach entry's calibration pass in each way the firmware can behave after the mode OFF. Skipped, and said so, without deps
 
@@ -33,6 +33,7 @@ import argparse
 import os
 import random
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -52,7 +53,7 @@ def run(cmd, **kw):
 
 def build(out, name, sources, cxx=False, extra=()):
     exe = out / name
-    run(['c++' if cxx else 'cc', *(CXXFLAGS if cxx else CFLAGS), *extra, *map(str, sources), '-o', str(exe)])
+    run([*shlex.split(os.environ.get('CXX' if cxx else 'CC', 'c++' if cxx else 'cc')), *(CXXFLAGS if cxx else CFLAGS), *extra, *map(str, sources), '-o', str(exe)])
     return exe
 
 
@@ -184,6 +185,60 @@ def test_net(out, tmp):
     check_output(build(out, 'net', [HERE / 'net.cpp'], cxx=True, extra=NET_FLAGS + ['-I', str(includes), '-I', str(HERE), '-I', str(DRIVER / 'Ath12kWifi/include'), '-I', str(DRIVER)]))
 
 
+def test_status(out):
+    glue = (DRIVER / 'PaganiWifi.cpp').read_text()
+    start = glue.index('void statusRow()\n')
+    function = glue[start:glue.index('\nvoid setStep(', start)]
+    start = glue.index('bool has(const char *s, const char *w)\n')
+    function = glue[start:glue.index('\nvoid pLog(', start)] + function
+    source = out / 'status.cpp'
+    source.write_text(r'''
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include "WifiBringup.h"
+#include "PaganiWifi.h"
+using namespace pagani_wifi;
+int32_t st[32]; Bringup gB; char gText[256][112]; uint32_t gTextN;
+uint64_t clockMs; uint64_t nowMs() { return clockMs; }
+enum { PAGANI_IO_WIFI = 0 }; char shown[68];
+void boot_progress_io_row(int, const char *line) { assert(strlen(line) < sizeof shown); strcpy(shown,line); }
+''' + function + r'''
+int main() {
+  st[0]=PaganiWifiStepStackUp; st[18]=2; st[13]=52;
+  statusRow(); assert(strstr(shown,"fw2 net0") && strstr(shown,"irq52"));
+  strcpy(gText[0],"1234 3 failed to start firmware: -110"); gTextN=257;
+  statusRow(); assert(strstr(shown,"WIFI f2 L01a") && strstr(shown,"failed to start firmware: -110"));
+  strcpy(gText[255],"1230 4 qmi failed to send wlan fw ini: -5");
+  clockMs=9000; statusRow(); assert(strstr(shown,"L02a") && strstr(shown,"wlan fw ini: -5"));
+  strcpy(gText[0],"1234 3 "); memset(gText[0]+7,'x',44); memset(gText[0]+51,'y',44); strcpy(gText[0]+95,"tail0123456789");
+  clockMs=0; statusRow(); assert(strstr(shown,"xxxxxxxxxx") && !strchr(shown,'y') && strlen(shown)<sizeof shown);
+  clockMs=3000; statusRow(); assert(strstr(shown,"L01b") && strstr(shown,"yyyyyyyyyy") && !strchr(shown,'x'));
+  clockMs=6000; statusRow(); assert(strstr(shown,"L01c") && strstr(shown,"tail0123456789"));
+  gTextN=1; clockMs=9000; statusRow(); assert(strstr(shown,"L01a"));
+  strcpy(gText[0],"1 3 short"); clockMs=3000; statusRow(); assert(strstr(shown,"L01b") && strlen(shown)<sizeof shown);
+  gTextN=300; st[27]=2; clockMs=0;
+  strcpy(gText[44],"9 3 rddm 0+20: first.c:123 calibration assert");
+  strcpy(gText[255],"10 3 rddm 1+70: second.c:456 FATAL");
+  strcpy(gText[43],"11 3 failed to send firmware start: -5");
+  strcpy(gText[45],"9 3 rddm-rec at0 1234");
+  statusRow(); assert(strstr(shown,"R01a") && strstr(shown,"first.c:123"));
+  clockMs=9000; statusRow(); assert(strstr(shown,"R02a") && strstr(shown,"second.c:456"));
+  clockMs=18000; statusRow(); assert(strstr(shown,"R01a"));
+  gText[44][0]=gText[255][0]=0;
+  strcpy(gText[42],"9 3 rddm upload: status=0 bytes=0");
+  clockMs=0; st[27]=-2; statusRow(); assert(strstr(shown,"R01a") && strstr(shown,"status=0"));
+  gText[42][0]=0; statusRow(); assert(strstr(shown,"L01a") && strstr(shown,"firmware start: -5"));
+  st[18]=4; st[23]=1; statusRow(); assert(strstr(shown,"fw4 net1"));
+  st[0]=-kStepLinkUp; statusRow(); assert(strstr(shown,"s-306") && strstr(shown,"ph"));
+  st[0]=-kStepRails; st[29]=-13; st[30]=0x8ad; st[31]=24;
+  statusRow(); assert(strstr(shown,"pm-13 p8ad a24"));
+  puts("PASS status: previous errors, complete log pages, ring wrap, bounds and failure precedence");
+}
+''')
+    check_output(build(out, 'status', [source], cxx=True, extra=['-I', str(DRIVER)]))
+
+
 def test_quiet():
     """The word has other drivers' bits (0 PaganiPanel, 1 PaganiBattery, 2 PaganiBt): a plain store here would let go of their holds."""
     glue = (DRIVER / 'PaganiWifi.cpp').read_text()
@@ -216,12 +271,9 @@ def test_stack(tmp):
     if not (module / 'deps/linux/drivers/net/wireless/ath/ath12k').is_dir():
         print('(the stack simulation skipped: no Ath12kWifi/deps)')
         return 0
-    result = subprocess.run(['bash', str(module / 'tools/sta-sim.sh')], capture_output=True, text=True)
-    text = (result.stdout + result.stderr).strip()
-    if result.returncode or not text.endswith('all passed'):
-        print(text)
-        sys.exit(f'FAIL: {module}/tools/sta-sim.sh exit {result.returncode}')
-    print('PASS station code: join, leave, a join from a joined network, a wrong key')
+    for check in ('test-mainline-runtime.py', 'test-supplicant.py'):
+        run([sys.executable, str(module / 'tools' / check)])
+    print('PASS production station lifecycle and original supplicant against a simulated AP')
     result = subprocess.run(['bash', str(module / 'tools/peach-sim.sh'), str(tmp / 'stack')], capture_output=True, text=True)
     lines = [line for line in (result.stdout + result.stderr).splitlines() if line.startswith(('PASS', 'FAIL'))]
     print('\n'.join(lines))
@@ -255,9 +307,10 @@ def main():
         check_output(build(out, 'smmu', [HERE / 'smmu.cpp'], cxx=True, extra=['-I', str(args.sm8750_kit)]))
         test_rddm(out, tmp)
         check_output(build(out, 'loggate', [HERE / 'loggate.c']))
+        test_status(out)
         test_quiet()
         stack = test_stack(tmp)
-    print(f'PASS: PaganiWifi host tests ({12 + 2 * stack} programs)')
+    print(f'PASS: PaganiWifi host tests ({13 + 3 * stack} programs)')
 
 
 if __name__ == '__main__':

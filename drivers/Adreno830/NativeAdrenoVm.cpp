@@ -26,13 +26,10 @@ static void reverse(ArmSmmu4KRange *first,ArmSmmu4KRange *last)
 {while(first<last && first<--last) {const ArmSmmu4KRange t=*first;*first++=*last;*last=t;}}
 static bool validBinding(const NativeAdrenoVmRegion &r,unsigned upper)
 {
-    return r.tables && r.arena && r.state && !r.tables->quarantined() &&
-        r.tables->deviceReferences() && r.tables->spanCount()==1 &&
-        r.tables->spans()[0].bytes==r.tables->bytes() && !r.tables->spans()[0].offset &&
-        r.arena->mapping==r.tables->mapping() && r.arena->upper_region==upper &&
-        r.arena->config.table_physical==r.tables->spans()[0].physical &&
-        r.arena->capacity_pages==r.tables->bytes()/4096 && r.state->prepared &&
-        !r.state->poisoned && !r.state->tables.leaf_pages;
+    return r.tables && r.arena && r.state && !r.tables->quarantined() && r.tables->deviceReferences() &&
+        r.arena->pages==r.tables->provider() && r.arena->upper_region==upper && r.arena->pages &&
+        r.arena->pages->find(r.arena->pages->cookie,r.arena->config.table_physical) &&
+        r.state->prepared && !r.state->poisoned && !r.state->tables.leaf_pages;
 }
 /* The VM lock (ARCHITECTURE 5.4, M10): page-table updates and their TLB synchronization. A wait for it goes to the call meter on the
  * VM's own clock: a submission holding the Ring lock waits here for another process's table transaction. */
@@ -294,8 +291,7 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
         if(span.offset!=offset || !span.physical || !span.bytes || ((span.physical|span.bytes)&4095) ||
             span.bytes>memory->bytes()-offset || span.physical>=limit || span.bytes>limit-span.physical)
             return kIOReturnBadArgument;
-        for(const auto &r:regions_)if(r.arena && overlap(span.physical,span.bytes,
-            r.arena->config.table_physical,r.arena->capacity_pages*UINT64_C(4096)))return kIOReturnBadArgument;
+        for(const auto &r:regions_)if(r.arena && r.tables->overlaps(span.physical,span.bytes))return kIOReturnBadArgument;
         offset+=span.bytes;
     }
     if(offset!=memory->bytes())return kIOReturnBadArgument;
@@ -476,6 +472,14 @@ IOReturn NativeAdrenoVm::mapLocked(NativeAdrenoMemory *memory,unsigned upper,uin
             high.arena?&high:nullptr,upper,&visibility_[upper],changes,spans,budget_,&update):
         ArmSmmu4KLiveUpdateContextBatch(&io_,bank_,context_,lower.arena?&lower:nullptr,
             high.arena?&high:nullptr,upper,&visibility_[upper],changes,spans,1,budget_,&update);
+    if(status==ArmSmmu4KCapacity && !regions_[upper].state->poisoned) {
+        if(memory->retireAfterQuiescence()!=kIOReturnSuccess)return fail(ArmSmmu4KStateMismatch);
+        --objects_;__atomic_store_n(&bytes_,bytes_-memory->bytes(),__ATOMIC_RELAXED);
+        const size_t slot=size_t(record-mappings_);*record=Mapping{};
+        if(slot<free_hint_)free_hint_=slot;
+        while(high_ && !mappings_[high_-1].memory)--high_;
+        result_.operation=status;return kIOReturnNoMemory;
+    }
     if(status)return fail(status);
     /* The programmer's sync_after_map (A830Smmu, annibale profile): once the leaves are published, one invalidation of the
      * bank's ASID and its TLBSYNC, which A830Smmu's I/O sends as TLBIASID + TLBSYNC = 1. A sync that does not complete within

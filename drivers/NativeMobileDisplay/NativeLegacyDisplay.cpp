@@ -642,6 +642,7 @@ public:
             if(IOWorkLoop *loop=getWorkLoop())loop->runAction([](OSObject *owner,void *value,void *,void *,void *)->IOReturn {
                 auto self=static_cast<NativeLegacyDisplay *>(owner);
                 self->displayOn=(uintptr_t)value!=0;
+                boot_progress_display_power(self->displayOn);
                 if(self->displayOn){self->autorefresh(true);native_dpu_idle=0;self->armVsync();}
                 else {
                     native_dpu_idle=1;          // the display probe stops reading before autorefresh may go off (DpuProbe.cpp)
@@ -731,6 +732,7 @@ public:
             }
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
             flipHome();
+            boot_progress_display_power(0);
             uint32_t y0,y1;gpuBand(bh,&y0,&y1);
             const uint64_t fillStart=mach_absolute_time();
             native_legacy_frame_stage(PAGANI_STAGE_TAKEN,fillStart);
@@ -754,6 +756,7 @@ public:
             return;
         }
         if(!surface->metaCast("IOSurface"))return;
+        if(displayOn)boot_progress_display_power(1);
         IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
         PE_Video video={};
         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);

@@ -63,7 +63,9 @@ class PaganiInput : public IOHIDDevice {
     bool dmaExposed=false,firstReadCaptured=false;
     geni_spi spi={};
     s3910 controller={};
-    s3910_frame previous={};
+    s3910_frame previous={},pendingFrame={};
+    bool pendingTouch=false;
+    unsigned touchReadErrors=0;
     pagani_keys keys=pagani_keys_initial();
     int pon=-1,gpio=-1;
     uint8_t lastButtons=0;
@@ -318,11 +320,26 @@ class PaganiInput : public IOHIDDevice {
         observe("HID report",rc);
         OSSafeReleaseNULL(buffer);return rc==kIOReturnSuccess;
     }
+    bool flushTouch() {
+        if (!pendingTouch) return true;
+        uint8_t report[62];s3910_hid_report(&pendingFrame,&previous,report);
+        if (!send(report,sizeof report)) return false;
+        previous=pendingFrame;pendingTouch=false;return true;
+    }
+    bool queueTouch(const s3910_frame &frame) {
+        if (pendingTouch) return false;
+        pendingFrame=frame;pendingTouch=true;return flushTouch();
+    }
+    bool retryTouchRead(int result) {
+        if (result>=0) {touchReadErrors=0;return false;}
+        // A bad packet can recover on the next scan; three failed scans end the contacts.
+        return controller.ready && (result==-5 || result==-71 || result==-110) && ++touchReadErrors<3;
+    }
     void releaseContacts() {
+        if (!flushTouch()) return;
         bool active=false;for (auto &c:previous.contact) active|=c.active!=0;
         if (!active) return;
-        s3910_frame empty={};uint8_t report[62];s3910_hid_report(&empty,&previous,report);
-        if (send(report,sizeof report)) previous=empty;
+        s3910_frame empty={};queueTouch(empty);
     }
     // Input script (InputScript.h, pagani-input-script): the touch device runs the timeline from this timer, the key device
     // presses the script's keys from its poll (pagani_script_keys). Unarmed, nothing below runs.
@@ -376,20 +393,23 @@ class PaganiInput : public IOHIDDevice {
         auto self=static_cast<PaganiInput *>(owner);
         if (!__atomic_load_n(&self->running,__ATOMIC_ACQUIRE)) return;
         if (self->touch) {
+            // Retry the original coordinates and ID before consuming a later down/move/lift.
+            if (!self->flushTouch()) {self->timer->setTimeoutMS(8);return;}
             if (self->controller.ready) self->sample=PeripheralWindow::read(&self->pins[5],4)&1;
             if (self->controller.ready && !self->sample) {
                 s3910_frame frame={};int rc=s3910_poll(&self->controller,&frame);
+                const bool retry=self->retryTouchRead(rc);
                 if (rc==1) {
                     __atomic_fetch_add(&pagani_input_touch_events,1u,__ATOMIC_RELAXED);
                     self->sample=0;for (unsigned i=0;i<S3910_CONTACTS;++i) if (frame.contact[i].active) self->sample|=1u<<i;
                     for (auto &c:frame.contact) if (c.active) {self->lastInputXY=(uint32_t)c.x<<16|c.y;break;}
                     if (!self->script.armed || self->scriptFrame()) {
-                        uint8_t report[62];s3910_hid_report(&frame,&self->previous,report);
-                        if (self->send(report,sizeof report)) self->previous=frame;
+                        self->queueTouch(frame);
                     }
                     self->showTouchEvents();
                 } else if (rc<0) {
-                    self->controller.ready=0;self->touchError=rc;self->setProperty("InputError",(uint32_t)rc,32);
+                    self->touchError=rc;self->observeTouch(rc);
+                    if (!retry) {self->controller.ready=0;self->setProperty("InputError",(uint32_t)rc,32);}
                 } else {
                     self->sample=self->controller.code;self->observe("TouchComm idle");
                 }

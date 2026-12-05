@@ -28,7 +28,7 @@ extern "C" {
 #define PW_SLEEP_CLOCK_PPID 0x0bau
 
 enum {PwSpmiOk = 0, PwSpmiIoError = -5, PwSpmiNotFound = -19, PwSpmiTimeout = -110, PwSpmiNotOwner = -1, PwSpmiLayout = -95,
-      PwSpmiArgument = -22};
+      PwSpmiArgument = -22, PwSpmiDenied = -13, PwSpmiDropped = -11};
 
 typedef struct {
     void *ctx;

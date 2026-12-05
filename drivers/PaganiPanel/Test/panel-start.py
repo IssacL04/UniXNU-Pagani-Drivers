@@ -14,6 +14,7 @@ With PANEL_START_TRACE=<file> it writes a hash of everything that happened (read
 on three controllers: two checkouts' files compare the default path register for register.
 """
 import os
+import shlex
 from pathlib import Path
 import shutil
 import subprocess
@@ -541,6 +542,6 @@ with tempfile.TemporaryDirectory(prefix='panel-start-') as work:
     binary = work / 'panel-start'
     trace = os.environ.get('PANEL_START_TRACE')
     sanitize = [] if trace else ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
-    subprocess.run(['c++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-overloaded-virtual', *sanitize, '-I', str(work), '-I', str(work / 'stubs'), '-I', str(platform), '-I', str(device),
+    subprocess.run([*shlex.split(os.environ.get('CXX', 'c++')), '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-overloaded-virtual', *sanitize, '-I', str(work), '-I', str(work / 'stubs'), '-I', str(platform), '-I', str(device),
                     str(work / 'main.cpp'), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

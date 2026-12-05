@@ -133,6 +133,45 @@ static void descriptor(const uint8_t *bytes,size_t length,bool touch) {
     assert(applications.size()==1 && applications[0]==(touch?std::make_pair(13u,4u):std::make_pair(1u,6u)));
 }
 
+struct TouchDelivery {
+    s3910_frame previous={},pendingFrame={};
+    s3910 controller={};
+    bool pendingTouch=false,fail=false;
+    unsigned touchReadErrors=0;
+    std::vector<std::vector<uint8_t>> reports;
+    bool send(const void *data,size_t size) {
+        if (fail) return false;
+        auto bytes=static_cast<const uint8_t *>(data);reports.emplace_back(bytes,bytes+size);return true;
+    }
+#include "PaganiTouchDelivery.inc"
+};
+static void touchDelivery() {
+    TouchDelivery delivery;delivery.controller.ready=1;
+    s3910_frame first={},moved={},lift={};
+    first.contact[7]={0,100,1};moved.contact[7]={2000,4000,1};
+    delivery.fail=true;assert(!delivery.queueTouch(first));
+    assert(!delivery.queueTouch(moved) && !delivery.previous.contact[7].active);
+    delivery.fail=false;assert(delivery.flushTouch());
+    assert(delivery.previous.contact[7].x==0 && delivery.reports[0][2]==7);
+    assert(delivery.queueTouch(moved) && delivery.previous.contact[7].x==2000);
+    delivery.fail=true;assert(!delivery.queueTouch(lift));
+    assert(delivery.previous.contact[7].active);
+    delivery.fail=false;assert(delivery.flushTouch());
+    const auto &up=delivery.reports.back();
+    assert(up[1]==2 && up[2]==7 && up[3]==(2000&255) && up[4]==(2000>>8));
+    assert(!delivery.previous.contact[7].active);
+    assert(delivery.retryTouchRead(-71) && delivery.retryTouchRead(-5));
+    assert(!delivery.retryTouchRead(1) && delivery.touchReadErrors==0);
+    assert(delivery.retryTouchRead(-110) && delivery.retryTouchRead(-71) && !delivery.retryTouchRead(-71));
+    delivery.controller.ready=0;assert(!delivery.retryTouchRead(-104));
+    first.contact[1]={1000,2000,1};first.contact[7]={9000,2000,1};
+    assert(delivery.queueTouch(first));
+    std::swap(first.contact[1].x,first.contact[7].x);
+    assert(delivery.queueTouch(first));
+    const auto &crossed=delivery.reports.back();
+    assert(crossed[2]==1 && crossed[8]==7 && delivery.previous.contact[1].x==9000);
+}
+
 static void edgeContacts() {
     bool state[256]={};
     auto edge=[&](unsigned id,bool changed,bool down,int x,int y) {
@@ -763,5 +802,5 @@ int main() {
     spiRead();touchV2();
     descriptor(buttonsDescriptor,sizeof buttonsDescriptor,false);descriptor(touchDescriptor,sizeof touchDescriptor,true);
     buttonDescriptor();
-    touch();edgeContacts();buttons();buttonAdapter();buses();panel();power();spiTiming();inputScript();puts("PASS: SPI, TouchComm v1/v2, touchscreen identity, HID contacts/edge lifecycle, buttons with the ring/silent switch, RPMh with the DRV-2 lock and timing, input script timeline/keys/aborts/default off");
+    touch();edgeContacts();touchDelivery();buttons();buttonAdapter();buses();panel();power();spiTiming();inputScript();puts("PASS: SPI, TouchComm v1/v2, touchscreen identity, HID contacts/edge lifecycle, buttons with the ring/silent switch, RPMh with the DRV-2 lock and timing, input script timeline/keys/aborts/default off");
 }

@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 # Lays out the generated include trees the sources are built from: out/pinned (public headers used as they are), out/ath12k-src and out/mhi-src
 # (links to the driver sources with the trace points replaced by empty ones).
 set -e
@@ -15,6 +16,19 @@ H=$L/drivers/bus/mhi/host; M=out/mhi-src
 rm -rf $M; mkdir -p $M
 for f in $H/*.c $H/internal.h; do ln -s $f $M/; done
 cp shim/mhi/trace.h $M/trace.h
+# MHI context words are only 4-byte aligned; preserve that when the field becomes a pointer.
+python3 - "$H/internal.h" "$M/internal.h" <<'PY_MHI'
+from pathlib import Path
+import sys
+source, target = map(Path, sys.argv[1:])
+text = source.read_text()
+field = '\t__le64 *ctxt_wp; /* point to ctxt wp */'
+assert text.count(field) == 1
+text = text.replace('struct mhi_ring {', 'typedef __le64 mhi_context_word __attribute__((aligned(4)));\n\nstruct mhi_ring {', 1)
+text = text.replace(field, '\tmhi_context_word *ctxt_wp; /* point to ctxt wp */')
+target.unlink()
+target.write_text(text)
+PY_MHI
 # One call is added to the generated copy of boot.c: the chip's boot loader is given its MHI contexts (and some time after the reset) before the image is offered.
 rm -f out/mhi-src/boot.c; cp $H/boot.c out/mhi-src/boot.c
 python3 - <<'PY'
@@ -141,6 +155,13 @@ PY
 rm -f $O/dp_htt.c; sed $'s/^\t\tath12k_debugfs_htt_ext_stats_handler(ab, skb);/\t\t{ extern void nw_htt_ext_stats(struct ath12k_base *, struct sk_buff *); nw_htt_ext_stats(ab, skb); }/' $A/dp_htt.c > $O/dp_htt.c
 grep -q 'nw_htt_ext_stats' $O/dp_htt.c || { echo "dp_htt.c patch missed" >&2; exit 1; }
 ln -sf $L/drivers/bus/mhi/common.h out/common.h
-# The peach entry (PaganiWifi's copy of Ath12kWifi, OnePlus 13T): PCI 0x110e probed as QCC2072 and the peach QMI hooks, each behind a
-# board option (tools/peach.py says which and why).
-python3 tools/peach.py "$A" "$O" || exit 1
+python3 tools/apply-ath12k-patches.py
+python3 tools/apply-os-patches.py
+python3 tools/prepare-mac80211.py
+python3 tools/prepare-mac80211.py --subsystem cfg80211
+python3 tools/prepare-crypto.py
+python3 tools/prepare-cfg80211-native.py
+python3 tools/prepare-cfg80211-events.py
+
+# Peach retains its QMI calibration and firmware restart after upstream source preparation.
+python3 tools/peach.py "$A" "$O"

@@ -45,7 +45,7 @@ C_SOURCES = ['MhiBoot.c', 'WifiFat.c', 'WifiFirmware.c', 'WifiDma.c', 'WifiPmic.
 CXX_SOURCES = ['WifiBringup.cpp', 'PaganiWifi.cpp']
 STAGED = 'PaganiWifiNet.cpp'
 HEADERS = ['PaganiWifi.h', 'PaganiWifiTables.h', 'WifiBringup.h', 'WifiFirmware.h', 'WifiFat.h', 'FatVolume.h', 'FatVolume.c', 'WifiDma.h',
-           'WifiPmic.h', 'WifiMhiLoad.h', 'MhiBoot.h', 'WifiUtil.h', 'WifiApple80211.h', 'WifiRddm.h']
+           'WifiPmic.h', 'WifiMhiLoad.h', 'MhiBoot.h', 'WifiUtil.h', 'WifiApple80211.h', 'WifiRddm.h', 'WifiSmmuWindow.h']
 WARNINGS = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator', '-Wno-reorder-init-list',
             '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier', '-Wno-sign-conversion',
             '-Wno-shorten-64-to-32']
@@ -59,11 +59,13 @@ WEAK = ['_boot_progress_trace', '_boot_log_export_put', '_native_ufs_part_find',
 # The Ath12kWifi entry points: weak defaults here, strong in the stack's objects (--with-ath12k).
 STACK = ['_nw_wifi_start', '_nw_wifi_step', '_nw_wifi_stats', '_nw_wifi_where', '_nw_wifi_set_events', '_nw_wifi_scan',
          '_nw_wifi_bss_count', '_nw_wifi_bss_get', '_nw_wifi_connect', '_nw_wifi_disconnect', '_nw_wifi_tx', '_nw_wifi_status_get',
-         '_nw_wifi_tx_reasons']
+         '_nw_wifi_tx_reasons', '_nw_wifi_power', '_nw_wifi_set_platform', '_nw_wifi_irq_mode',
+         '_nw_wifi_irq_pending', '_nw_wifi_poll', '_nw_wifi_wait_ms', '_nw_wifi_control_transport_set',
+         '_nw_wifi_control_attach', '_nw_wifi_control_detach', '_nw_wifi_control_receive', '_nw_wifi_control_writable']
 # What libAdreno830.a must define for PaganiWifi (and this archive must not).
 PLATFORM = ['_Sm8750CmdDbCopy', '_Sm8750CmdDbVrm', '_Sm8750CmdDbBcm', '_Sm8750BcmCommand', '_Sm8750RpmhWriteActive',
             '_Sm8750AossQmpInit', '_Sm8750AossQmpSend']
-# The stack's symbols the board must still see after the renaming (sheng's keep list, plus the board option hook of the peach entry).
+# Keep board callbacks visible to the stack after its internal symbols are renamed.
 KEEP = set(STACK) | {'_nw_wifi_stop', '_nw_board_option'}
 
 
@@ -201,7 +203,7 @@ def strong_per_member(archive):
 
 
 def build_stack(module, out, fetch):
-    """The Ath12kWifi stack as kernel objects (UniXNU-sheng scripts/build-ath12k-wifi.py, commit 08cde20e, adapted): returns them."""
+    """The Ath12kWifi stack as kernel objects (UniXNU-sheng scripts/build-ath12k-wifi.py, commit 4601795, adapted): returns them."""
     if not (module / 'deps/linux/drivers/net/wireless/ath/ath12k').is_dir():
         if not fetch:
             fail(f'{module}/deps missing: run {module}/tools/fetch-sources.sh once (Linux v7.0.14, FreeBSD releng/15.1), '
@@ -213,11 +215,15 @@ def build_stack(module, out, fetch):
     flags = ['-target', 'arm64-apple-ios17.0', '-mkernel', '-O2', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common',
              '-fno-strict-aliasing', '-fwrapv', '-fno-stack-protector', '-Wno-incompatible-pointer-types', '-Wno-error',
              '-fno-delete-null-pointer-checks', '-mgeneral-regs-only', '-momit-leaf-frame-pointer', '-std=gnu11', '-w',
-             '-DCONFIG_ATH12K_DEBUG', '-nostdinc', '-isystem', str(module / 'shim/libc'), '-isystem', resource, '-include', 'lx_pci.h',
+             '-DCONFIG_ATH12K_DEBUG', '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',
+             '-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0', '-DCONFIG_MAC80211_RC_DEFAULT=""', '-nostdinc', '-isystem', str(module / 'shim/libc'), '-isystem', resource, '-include', 'lx_pci.h',
              '-I', str(module / 'shim/include'), '-I', str(module / 'include'), '-I', str(module / 'out/pinned'),
-             '-I', str(module / 'src')]
+             '-I', str(module / 'src'), '-I', str(module / 'out')]
     trees = {'ath12k': ['-I', str(module / 'out/ath12k-src'), '-I', str(module / 'out/ath12k-src/wifi7')],
-             'mhi': ['-I', str(module / 'out/mhi-src')]}
+             'mhi': ['-I', str(module / 'out/mhi-src')], 'qmi': ['-I', str(module / 'out/os-src')]}
+    trees.update({name: ['-I', str(module / 'out' / name)] for name in ('mac80211', 'cfg80211')})
+    trees['generated'] = trees['cfg80211']
+    trees['crypto'] = ['-I', str(module / 'shim/crypto'), '-I', str(module / 'out/crypto')]
     stack = out / 'ath12k'
     shutil.rmtree(stack, ignore_errors=True)
     stack.mkdir(parents=True)
@@ -231,15 +237,26 @@ def build_stack(module, out, fetch):
             src = module / 'out/ath12k-src' / name
         elif tree == 'mhi':
             src = module / 'out/mhi-src' / name
+        elif tree == 'qmi':
+            src = module / 'out/os-src' / name
+        elif tree in ('mac80211', 'cfg80211', 'crypto'):
+            src = module / 'out' / tree / name
+        elif tree == 'generated':
+            src = module / 'out' / name
         else:
             src = module / name
         obj = stack / (('w7_' if '/wifi7/' in str(src) else tree + '_' if tree else '') + src.stem + '.nwk.o')
         extra = trees.get(tree, trees['ath12k'] if name.startswith('src/') else [])
+        if name.startswith('src/nw_cfg80211_'): extra = trees['cfg80211']
+        if name == 'src/nw_fils.c': extra = trees['mac80211']
+        if name == 'src/nw_crypto_mac80211.c': extra = trees['crypto'] + trees['mac80211']
+        if tree == 'crypto' and name == 'aes-siv.c':
+            extra = [*extra, '-Daes_siv_encrypt=nw_aes_siv_encrypt', '-Daes_siv_decrypt=nw_aes_siv_decrypt']
         jobs.append((src, obj, extra))
 
     def one(job):
         src, obj, extra = job
-        r = subprocess.run([clang, '-c', *flags, *extra, str(src), '-o', str(obj)], capture_output=True, text=True)
+        r = subprocess.run([clang, '-c', *extra, *flags, str(src), '-o', str(obj)], capture_output=True, text=True)
         if r.returncode:
             sys.stderr.write(r.stderr[-4000:])
             fail(f'stack object failed: {src}')
@@ -318,6 +335,8 @@ def main():
     subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *map(str, objects + stack)], check=True)
     defined, undefined = symbols([archive])
     problems = [f'{name} not defined' for name in REQUIRED if defined.get(name) != 'strong']
+    problems += [f'{name} board callback was renamed inside the stack' for name in ('_nw_board_option',)
+                 if '_nwk' + name in defined]
     problems += [f'{name} must be a weak definition' for name in WEAK if defined.get(name) != 'weak']
     wanted = 'strong' if stack else 'weak'
     problems += [f'{name} must be {wanted}' for name in STACK if defined.get(name) != wanted]

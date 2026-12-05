@@ -12,7 +12,7 @@
 #include "A830Profile.h"
 #include "Adreno830Status.h"
 #include "Sm8750GpuLevels.h"
-#include "../../UniXNU/kits/AdrenoFirmware/AdrenoHfiVotes.h"
+#include "AdrenoHfiVotes.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

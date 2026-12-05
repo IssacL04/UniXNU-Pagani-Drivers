@@ -73,7 +73,7 @@ struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;   // in
 int gAssocResult = kAssocOk;
 unsigned gScanCursor, gScanning;
 bool gUserJoin;   // the wireless daemon joined, left or switched the radio off: the join from the seed steps aside
-bool gLeaving;    // the link that ends next was given up on request: a leave, the radio off, a join from another network
+bool gLinkSuppressed, gJoinPending;
 bool gScanFresh;  // the results on offer come from a scan of the radio, not from the cache
 nw_bss_info gJoined;   // the network as it was joined: the module's list holds it only for as long as its beacons keep it there
 uint32_t gLogged[256 / 32];
@@ -108,6 +108,27 @@ void post_link(bool up) {
   pagani_kev_post(&msg);
 }
 
+void post_link_down(bool involuntary, int reason) {
+  post_link(false);
+  link_event ev{}; ev.down = 1; ev.involuntary = involuntary; ev.reason = static_cast<uint32_t>(reason);
+  post_event(kEvLinkChanged, &ev, sizeof ev);
+  post_event(kEvBssidChanged, nullptr, 0); post_event(kEvSsidChanged, nullptr, 0);
+}
+void disconnect_user() {
+  const bool pending=__atomic_exchange_n(&gJoinPending,false,__ATOMIC_ACQ_REL);
+  gUserJoin=true;gLinkSuppressed=true;gAssocResult=kAssocFailed;
+  nw_wifi_disconnect();pagani_wifi_wake();
+  post_link_down(false,0);
+  if(pending)post_event(kEvAssocDone,nullptr,0);
+}
+void visible_status(nw_wifi_status &st) {
+  nw_wifi_status_get(&st);
+  if(!gPower || gLinkSuppressed) {
+    st.state=NW_STA_IDLE;st.ssid_len=0;memset(st.ssid,0,sizeof st.ssid);
+    memset(st.bssid,0,sizeof st.bssid);st.freq_mhz=0;st.signal_dbm=0;
+  }
+}
+
 // ---- what the module tells us ----
 void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0); }
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
@@ -118,26 +139,38 @@ bool find_bss(const uint8_t bssid[6], nw_bss_info &b) {
   return false;
 }
 void on_connect_done(int result) {
-  gLeaving = false;
+  if (!gPower || gLinkSuppressed) {
+    log(6, "wifi-net: ignore join completion after explicit disconnect: %d", result);
+    return;
+  }
+  nw_wifi_status snapshot; nw_wifi_status_get(&snapshot);
+  if (result == NW_RES_OK && snapshot.state != NW_STA_UP) {
+    log(6, "wifi-net: ignore authorization without an active link"); return;
+  }
   gAssocResult = result == NW_RES_OK ? kAssocOk : result == NW_RES_BAD_KEY ? kAssocBadKey : result == NW_RES_TIMEOUT ? kAssocTimeout : kAssocFailed;
+  const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
   log(kLogStep, "wifi-net: join finished: module result %d", result);
-  if (result == NW_RES_OK) { nw_wifi_status now; nw_wifi_status_get(&now); nw_bss_info b; if (find_bss(now.bssid, b)) gJoined = b; post_link(true); }
-  post_event(kEvAssocDone, nullptr, 0);
+  if(result==NW_RES_OK) {nw_bss_info b;if(find_bss(snapshot.bssid,b))gJoined=b;}
+  if(result==NW_RES_OK)post_link(true);
+  if (pending) post_event(kEvAssocDone, nullptr, 0);
   if (result == NW_RES_OK) {
     post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, nullptr, 0);
     nw_wifi_status st; nw_wifi_status_get(&st);
-    link_event ev; memset(&ev, 0, sizeof ev); ev.rssi = st.signal_dbm; ev.noise = static_cast<uint16_t>(-95); ev.snr = static_cast<uint16_t>(st.signal_dbm + 95);
+    link_event ev; memset(&ev, 0, sizeof ev); ev.rssi = st.signal_dbm; ev.noise = static_cast<uint16_t>(-95); ev.snr = st.signal_dbm > -95 ? st.signal_dbm + 95 : 0;
     post_event(kEvLinkChanged, &ev, sizeof ev);
   }
 }
-// wifid's idea of the link moves only on these events (__WiFiDeviceProcessLinkEvent; the BSSID change refreshes State:/Network/Interface/en0/AirPort).
 void on_link_lost(int reason) {
-  const bool asked = gLeaving; gLeaving = false;
-  log(kLogStep, "wifi-net: link lost: reason %d%s", reason, asked ? ", as asked" : "");
-  post_link(false);
-  link_event ev = linkDown(asked, static_cast<uint32_t>(reason));
-  post_event(kEvLinkChanged, &ev, sizeof ev);
-  post_event(kEvBssidChanged, nullptr, 0); post_event(kEvSsidChanged, nullptr, 0);
+  log(kLogStep, "wifi-net: link lost: reason %d", reason);
+  if(gLinkSuppressed)return;
+  gAssocResult = kAssocFailed;
+  post_link_down(true, reason);
+}
+void on_link_update(const nw_wifi_status *status) {
+  if (!gPower || gLinkSuppressed || status->state != NW_STA_UP || status->signal_dbm >= 0) return;
+  link_event event{}; event.rssi = status->signal_dbm;
+  event.noise = static_cast<uint16_t>(-95); event.snr = status->signal_dbm > -95 ? status->signal_dbm + 95 : 0;
+  post_event(kEvLinkChanged, &event, sizeof event);
 }
 // What the address configuration exchanges, as it crosses the interface: DHCP messages (type, transaction, offered address) and ARP, the first
 // ones of each direction, and per-kind counts for the traffic line.
@@ -200,7 +233,7 @@ void on_rx(const uint8_t *eth, size_t length) {
   const errno_t e = ifnet_input(gIf, m, &inc);
   if (e) { gRxErrors++; gRxLastError = e; } else gRxFrames++;
 }
-const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx };
+const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, nullptr, nullptr, on_link_update };
 
 // ---- the interface ----
 errno_t if_output(ifnet_t, mbuf_t m) {
@@ -257,7 +290,7 @@ void country(char cc[3]) {
 int map_state(unsigned s) { switch (s) { case NW_STA_SCANNING: return 1; case NW_STA_AUTH: return 2; case NW_STA_ASSOC: case NW_STA_KEYS: return 3; case NW_STA_UP: return 4; default: return 0; } }
 
 int apple80211(bool set, apple80211req &rq) {
-  nw_wifi_status st; nw_wifi_status_get(&st);
+  nw_wifi_status st; visible_status(st);
   const int type = rq.req_type;
   // (not on the stack: the largest answer is 4824 bytes)
   union Out { uint8_t raw[5120]; channels_list chans; scan_result res; };
@@ -270,7 +303,13 @@ int apple80211(bool set, apple80211req &rq) {
   if (set) {
     switch (type) {
     // (a daemon that only powers the radio on, as it does when it starts, leaves the join from the seed alone: it has no network of its own after a boot from the seed)
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; gPower = in[2] != 0; log(kLogStep, "wifi-net: power set %u", in[2]); if (!gPower) { gUserJoin = true; gLeaving = st.state >= NW_STA_AUTH; nw_wifi_disconnect(); } post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: {
+      uint32_t in[6];if(copy_in(rq,in,sizeof in))return EFAULT;
+      gPower=in[2]!=0;log(kLogStep,"wifi-net: power set %u",in[2]);
+      if(!gPower)disconnect_user();
+      nw_wifi_power(gPower);pagani_wifi_wake();
+      post_event(kEvPowerChanged,nullptr,0);return 0;
+    }
     case kScanReq: case kScanReqMultiple: {
       uint8_t buf[0x80]; if (copy_in(rq, buf, sizeof buf)) return EFAULT;
       uint32_t ssidLength; memcpy(&ssidLength, buf + 16, 4); const uint8_t *ssid = buf + 20;
@@ -283,21 +322,25 @@ int apple80211(bool set, apple80211req &rq) {
       gScanning = 1; gScanCursor = 0; gScanFresh = true; gResultsShown = 0; nw_wifi_scan(ssidLength && ssidLength <= 32 ? ssid : nullptr, ssidLength <= 32 ? ssidLength : 0); return 0; }
     case kAssociate: {
       assoc_request a; if (copy_in(rq, &a, sizeof a)) return EFAULT;
-      if (a.ssid_length > 32) return EINVAL;
+      if(!gPower)return ENETDOWN;
+      if(!a.ssid_length || a.ssid_length>32 || a.key_length>64) {memset(&a,0,sizeof a);return EINVAL;}
       const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] | a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
       const bool hasKey = a.key_length != 0 && a.key_length <= 64; char pass[65]; memset(pass, 0, sizeof pass); if (hasKey) memcpy(pass, a.key, a.key_length);
       // cipher 6: the daemon already derived the pairwise master key (32 bytes); the module takes it as 64 hex digits
       unsigned keyLength = a.key_length;
       if (hasKey && a.key_cipher == kKeyCipherPmk && a.key_length == 32) { pmkHex(a.key, pass); keyLength = 64; }
-      gAssocResult = kAssocFailed; gUserJoin = true; gLeaving = st.state >= NW_STA_AUTH;
+      const bool replacing=st.state>=NW_STA_AUTH;
+      if(replacing)disconnect_user();
+      gAssocResult = kAssocFailed; gUserJoin = true;gLinkSuppressed=false;gJoinPending=true;
       const uint8_t *raw = reinterpret_cast<const uint8_t *>(&a);
       log(kLogStep, "wifi-net: join: ssid length %u, bssid given %d, key length %u cipher %u%s%s", a.ssid_length, hasBssid, a.key_length, a.key_cipher,
-          raw[kAssocFlags] & kAssocFlagPrivateMac ? ", private address asked (the board's stays)" : "", gLeaving ? ", from a joined network" : "");
+          raw[kAssocFlags] & kAssocFlagPrivateMac ? ", private address asked (the board's stays)" : "", replacing ? ", from a joined network" : "");
       gKeyed = hasKey; int r = nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
+      if(r)gJoinPending=false;else pagani_wifi_wake();
       return r ? EINVAL : 0; }
-    case kDisassociate: case kDeauth:   // (a link that is up ends in on_link_lost, with its events)
-      gUserJoin = true; gLeaving = st.state >= NW_STA_AUTH; log(kLogStep, "wifi-net: leave"); nw_wifi_disconnect(); if (st.state != NW_STA_UP) post_link(false); return 0;
+    case kDisassociate: case kDeauth:
+      log(kLogStep,"wifi-net: leave");disconnect_user();return 0;
     case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
     default: return EOPNOTSUPP;
     }
@@ -555,7 +598,7 @@ void autoJoin(void *, wait_result_t) {
     for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i)
       if (!nw_wifi_bss_get(i, &b) && b.ssid_len == sl && !memcmp(b.ssid, ssid, sl)) { found = true; break; }
     if (round < 40 || found) log(6, "wifi-net: auto join round %u: %d networks seen, wanted one %s", round, nw_wifi_bss_count(), found ? "found" : "not found");
-    if (found) { gKeyed = hasPsk; const int r = nw_wifi_connect(reinterpret_cast<const uint8_t *>(ssid), sl, nullptr, hasPsk ? psk : nullptr, hasPsk ? pl : 0); log(6, "wifi-net: auto join requested: %d", r); }
+    if (found) { gKeyed = hasPsk;gLinkSuppressed=false;gJoinPending=true; const int r = nw_wifi_connect(reinterpret_cast<const uint8_t *>(ssid), sl, nullptr, hasPsk ? psk : nullptr, hasPsk ? pl : 0); if(r)gJoinPending=false;else pagani_wifi_wake();log(6, "wifi-net: auto join requested: %d", r); }
     else nw_wifi_scan(nullptr, 0);
   }
   memset(psk, 0, sizeof psk);

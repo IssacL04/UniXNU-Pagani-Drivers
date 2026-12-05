@@ -30,7 +30,7 @@ struct NativeAdrenoGmuContextConfig {
     void *map_cookie;
 };
 class NativeAdrenoGmuContext final {
-    NativeAdrenoMemory tables_;
+    NativeAdrenoTablePages tables_;
     NativeAdrenoSmmuContext smmu_;
     NativeAdrenoVm vm_;
     unsigned output_bits_=0;
@@ -48,7 +48,7 @@ public:
     /* The VM of the attached context (after VmAttach; the GMU memory maps through it). */
     NativeAdrenoVm *vm() {return used_ && vm_.attached()?&vm_:nullptr;}
     NativeAdrenoSmmuContext &smmu() {return smmu_;}
-    const NativeAdrenoMemory &tables() const {return tables_;}
+    const NativeAdrenoTablePages &tables() const {return tables_;}
     unsigned outputBits() const {return output_bits_;}
 };
 /* The output size of an SMMU context from IDR2.OAS ({32,36,40,42,44,48}), capped at the driver's 40-bit allocation ceiling;

@@ -112,7 +112,11 @@ extern "C" int native_ufs_log_panic (uint32_t waitUs)
   uint64_t deadline;
   clock_interval_to_deadline (waitUs, kMicrosecondScale, &deadline);
   const bool claimed = ufsLogClaim ([] { return IOLockTryLock (gHost.lock) != 0; }, [&] { return mach_absolute_time () >= deadline; },
-                                    [] { __asm__ volatile ("yield"); });
+                                    [] {
+#if defined(__aarch64__)
+                                      __asm__ volatile ("yield");
+#endif
+                                    });
   if (!claimed) return 0;
   gLogPanicOwned = true;
   return gHost.ready && !gHost.poisoned;

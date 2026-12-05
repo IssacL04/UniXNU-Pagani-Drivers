@@ -200,7 +200,13 @@ IOReturn NativeAdrenoMemory::finishPooled()
     if(!unzeroed_)return kIOReturnSuccess;
     bzero(mapping_,bytes_);
     /* Through a write-combined pool's own mapping the zeros go to DRAM; the barrier completes them. */
-    if(pool.write_combined)__asm__ volatile("dsb sy":::"memory");
+    if(pool.write_combined) {
+#if defined(__aarch64__)
+        __asm__ volatile("dsb sy":::"memory");
+#else
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+    }
     else {
         const IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,bytes_,NativeAdrenoClean);
         if(status)return status;

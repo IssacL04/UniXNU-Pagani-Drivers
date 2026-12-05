@@ -693,6 +693,8 @@ uint32_t NativeGOPPresenter::cacheMapping(task_t, IOSurface *, IOMemoryDescripto
 
 ### M11 DCVS、温控、主机票降档实验与 LLCC
 
+2026-11-07 IssacL04 候选沿用 profile 1，显式 `pagani-gpu-ttarget=85` 启用现有逐档闭环，配合 `maxlevel=9` 和 `dcvs-min=342`。`testAnnibaleThermalTarget` 覆盖 70°C 不再跌到 160 MHz、85°C 门槛、逐档回落/恢复、105°C 紧急限频、传感器失效以及原投票语义。该候选尚待真机温度与帧时间验证；下表保留原设计的历史验收流程。
+
 **目标**：按忙度调频，同时上线温度封顶；用单变量实验判断主机 DDR/CX/MX 票能否从作者实测值往下降（默认值只在实验证明 UFS、CPU 拷贝、显示都不受影响后才改）；启用 LLCC。
 
 **前提**：只读 DPU 探针（M12 步 1，可提前并行做）已经可用，`underruns` 计数能读到；没有它，步 2–4 的“无欠载”无法判定。

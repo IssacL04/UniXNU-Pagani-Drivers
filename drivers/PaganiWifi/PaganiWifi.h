@@ -23,7 +23,8 @@ void pagani_wifi_start(void);
  *  [15] MHI execution environment   [16] amss bytes   [17] firmware source (1 partition, 2 seed)   [18] nw_wifi_stats.stage
  *  [19] scans   [20] networks seen   [21] frames   [22] the stack's last error   [23] network service up (1)
  *  [24] chip TCSR_SOC_HW_VERSION   [25] BHI execution environment at stage 4   [26] MHI status register at stage 4
- *  [27] firmware crash: 1 + the messages found in its RAM dump, negative the reader's error (WifiRddm.h), 0 no crash seen */
+ *  [27] firmware crash: 1 + the messages found in its RAM dump, negative the reader's error (WifiRddm.h), 0 no crash seen
+ *  [28] MAC publication bits: 1 unique-chip-id derived, 2 chosen address present, 4 arm-io/wlan address present */
 extern volatile int32_t pagani_wifi_status[32];
 
 /* Steps of stages 4 to 6 beyond WifiBringup.h's. */

@@ -1916,11 +1916,11 @@ int main()
               !std::strcmp(Adreno830KnobTable[Adreno830KnobTtarget].name,"pagani-gpu-ttarget"));
         perfKnobs+=2;
         b=board13t();
-        CHECK(run(&b)==kIOReturnSuccess && lastDcvs.thermalTargetDeci==950);
+        CHECK(run(&b)==kIOReturnSuccess && lastDcvs.thermalTargetDeci==950 && !lastDcvs.thermalTargetGiven);
         b=board13t();b.knobs.ttarget=75;
         CHECK(run(&b)==kIOReturnSuccess && lastDcvs.thermalTargetDeci==750);
-        b=board13t(A830ProfileAnnibale);b.knobs.ttarget=100;
-        CHECK(run(&b)==kIOReturnSuccess && lastDcvs.thermalTargetDeci==1000);
+        b=board13t(A830ProfileAnnibale);b.knobs.ttarget=100;b.flags|=1u<<Adreno830KnobTtarget;
+        CHECK(run(&b)==kIOReturnSuccess && lastDcvs.thermalTargetDeci==1000 && lastDcvs.thermalTargetGiven);
         perfRuns+=3;
         b=board13t();b.knobs.ttarget=101;
         expectFault(&b,A830S0StepKnobs,A830ReasonArgument,kIOReturnBadArgument,&perfFaults);

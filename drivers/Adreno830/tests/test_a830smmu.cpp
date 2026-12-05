@@ -90,15 +90,16 @@ static unsigned annibaleTlb(size_t from)
 /* The descriptor of va through a lower-region arena (32-bit input: L1 at the root page, L2, L3). */
 static uint64_t leafOf(const ArmSmmu4KLiveArena *arena,uint64_t va)
 {
-    size_t page=0;
-    for(unsigned level=1;level<3;++level) {
-        /* Level 1 indexes the input size's top bits: 2 for 32 bits, 4 for the 16 GiB aperture's 34. */
-        const unsigned shift=39-9*level,index=unsigned((va>>shift)&(level==1?(1u<<(arena->config.input_bits-30))-1:511));
-        const uint64_t entry=arena->mapping[page*512+index];
-        CHECK((entry&3)==3);
-        page=size_t(((entry&0x0000fffffffff000ull)-arena->config.table_physical)/4096);
+    const auto *pages=arena->pages;
+    const volatile uint64_t *table=pages->find(pages->cookie,arena->config.table_physical);
+    const unsigned start=4-(arena->config.input_bits-12+8)/9;
+    for(unsigned level=start;level<3;++level) {
+        if(!table)return 0;
+        const uint64_t entry=table[(va>>(12+9*(3-level)))&511];
+        if((entry&3)!=3)return 0;
+        table=pages->find(pages->cookie,entry&UINT64_C(0xFFFFFFFFF000));
     }
-    return arena->mapping[page*512+((va>>12)&511)];
+    return table?table[(va>>12)&511]:0;
 }
 static void fault(void *cookie,const A830SmmuFault &f)
 {
@@ -267,7 +268,7 @@ static void takeOverCases(uint32_t aperture_gib)
     CHECK(model.at(0x800+4)==0x80000005 && model.at(0xC00+4)==0x302);
     CHECK(model.at(0x1000+8)==0x1F300 && model.at(0x1800+8)==1);
     CHECK(model.at(cb2+0x30)==tcrOf(2) && model.at(cb2+0x10)==0x38071 && model.at(cb2)==sctlrRead());
-    CHECK(model.at64(cb2+0x20)==(uint64_t(3)<<48|gmu.tables().spans()[0].physical) && model.at64(cb2+0x28)==0);
+    CHECK(model.at64(cb2+0x20)==(uint64_t(3)<<48|gmu.smmu().arena()->config.table_physical) && model.at64(cb2+0x28)==0);
     CHECK(model.at(cb2+0x38)==mair0() && model.at(cb2+0x3C)==0 && model.at(cb2+4)==(annibale()?cb2Actlr:0x303u));
     CHECK(gmuReport.program.mismatch==0 && gmuReport.program.got.tcr2==0x38071 && gmuReport.program.got.sctlr==sctlrRead());
     CHECK(gmuReport.program.actlr_read==(annibale()?cb2Actlr:0x303u) && gmuReport.program.context_offset==cb2);
@@ -288,7 +289,7 @@ static void takeOverCases(uint32_t aperture_gib)
     NativeAdrenoGpuContextConfig gpuConfig{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,aperture_gib,0,true};
     const unsigned wcBefore=wcPages;
     CHECK(gpu.bringUp(gpuConfig,nullptr,&gpuReport)==kIOReturnSuccess && gpu.ready());
-    CHECK(gpuReport.streams==2 && gpuReport.table_pages==(aperture_gib==16?8209u:aperture_gib==4?2053u:1027u));
+    CHECK(gpuReport.streams==2 && gpuReport.table_pages>1 && gpuReport.table_pages<10);
     CHECK(gpu.apertureBytes()==(uint64_t(aperture_gib)<<30) && gpu.inputBits()==(aperture_gib==16?34u:32u));
     CHECK(gpu.smmu().arena()->bytes==gpu.apertureBytes() && gpu.smmu().stateHandle()->tables.table_pages==gpuReport.table_pages);
     CHECK(wcPages-wcBefore==(0x1C000+0x7000+0x8000+3*0x1000)/4096);   /* every kernel buffer write-combined */
@@ -329,8 +330,8 @@ static void takeOverCases(uint32_t aperture_gib)
     CHECK((leafOf(arena,0x302000)&~0x0000fffffffff000ull)==0x0060000000000E03ull);
     CHECK(leafOf(arena,0x300000)==(buffers[GpuBufferMemptrs].physical|0x0060000000000E03ull));
     /* TCR 0x803519 walks the same root page with 512 slots: the ones past the aperture the IOVAs use (4 or 16 GiB) are all invalid. */
-    for(unsigned slot=aperture_gib==16?16u:4u;slot<512;++slot)CHECK(!arena->mapping[slot]);
-    if(aperture_gib==16)for(unsigned slot=0;slot<16;++slot)CHECK(arena->mapping[slot]&1);   /* every 1 GiB slot has its table */
+    for(unsigned slot=aperture_gib==16?16u:4u;slot<512;++slot)CHECK(!arena->pages->find(arena->pages->cookie,arena->config.table_physical)[slot]);
+    CHECK(arena->pages->find(arena->pages->cookie,arena->config.table_physical)[0]&1);
     NativeAdrenoVm *vm=gpu.vm();
     CHECK(vm && NativeAdrenoGpuContextVm()==vm && vm->bank()==0);
     /* Client mappings: write-combined own BOs non-cacheable outer shareable (0x0060...E43). */
@@ -793,7 +794,7 @@ static void wideFallbackCases()
         NativeAdrenoGmuContextReport report;
         NativeAdrenoGpuContextConfig config{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,16,0,true};
         CHECK(gpu.bringUp(config,nullptr,&report)==kIOReturnSuccess && gpu.ready());
-        CHECK(report.table_pages==c.pages && gpu.apertureBytes()==c.aperture && gpu.inputBits()==c.input_bits);
+        CHECK(report.table_pages>1 && report.table_pages<c.pages && gpu.apertureBytes()==c.aperture && gpu.inputBits()==c.input_bits);
         CHECK(model.at(A830SmmuModel::cb(0)+0x30)==(c.input_bits==34?tcrOf0(16):tcrOf(0)) && model.aborts==0 && model.violations==0);
         CHECK(smmu.releaseAll()==kIOReturnSuccess);
     }

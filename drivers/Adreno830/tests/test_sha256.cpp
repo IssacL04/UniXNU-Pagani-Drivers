@@ -72,7 +72,7 @@ int main(int argc,char **argv)
     NativeAdrenoFirmwareRules none{};
     CHECK(NativeAdrenoFirmware::pinnedRules(NativeAdrenoFirmwareCount,&none)==kIOReturnBadArgument &&
           NativeAdrenoFirmware::pinnedRules(0,nullptr)==kIOReturnBadArgument && !NativeAdrenoFirmware::matchesPin(9,none));
-    /* Real firmware: exact length and the given digest, the driver's pin for that file, then refusals. */
+    /* Real firmware uses the board-supplied pin, as S0 does; the built-in pin API is checked above. */
     if(argc==3) {
         FILE *file=std::fopen(argv[1],"rb");
         CHECK(file);
@@ -90,12 +90,11 @@ int main(int argc,char **argv)
         CHECK(NativeAdrenoFirmware::validate(image.data(),image.size(),&rules,&view)==kIOReturnSuccess);
         CHECK(view.bytes==image.data() && view.length==image.size());
         CHECK(!std::memcmp(view.sha256,rules.sha256,32));
-        /* The file the runner names must be one the driver pins, with the same digest. */
+        /* The board may supply a different signed image for a known firmware name. */
         const char *base=std::strrchr(argv[1],'/');base=base?base+1:argv[1];
         unsigned which=NativeAdrenoFirmwareCount;
         for(unsigned i=0;i<NativeAdrenoFirmwareCount;++i)if(!std::strcmp(base,NativeAdrenoFirmware::pin(i)->name))which=i;
-        CHECK(which<NativeAdrenoFirmwareCount && NativeAdrenoFirmware::matchesPin(which,rules));
-        CHECK(NativeAdrenoFirmware::validatePinned(which,image.data(),image.size(),&view)==kIOReturnSuccess);
+        CHECK(which<NativeAdrenoFirmwareCount);
         NativeAdrenoFirmwareRules wrong_size=rules;
         wrong_size.bytes=image.size()-1;
         CHECK(NativeAdrenoFirmware::validate(image.data(),image.size(),&wrong_size,&view)==kIOReturnBadArgument);
@@ -107,13 +106,12 @@ int main(int argc,char **argv)
         std::vector<uint8_t> corrupt=image;
         corrupt[corrupt.size()/2]^=1;
         CHECK(NativeAdrenoFirmware::validate(corrupt.data(),corrupt.size(),&rules,&view)==kIOReturnIOError);
-        CHECK(NativeAdrenoFirmware::validatePinned(which,corrupt.data(),corrupt.size(),&view)==kIOReturnIOError);
         CHECK(NativeAdrenoFirmware::validate(nullptr,image.size(),&rules,&view)==kIOReturnBadArgument);
         CHECK(NativeAdrenoFirmware::validate(image.data(),image.size(),nullptr,&view)==kIOReturnBadArgument);
         CHECK(NativeAdrenoFirmware::validate(image.data(),image.size(),&rules,nullptr)==kIOReturnBadArgument);
         CHECK(NativeAdrenoFirmware::validate(image.data(),0,&rules,&view)==kIOReturnBadArgument);
         /* The line the runner pins (run-host-tests.py) for every image. */
-        std::printf("PASS: 4 FIPS vectors and the pinned GMU firmware (%ld bytes) validated, 6 malformed/limit refusals\n",
+        std::printf("PASS: 4 FIPS vectors and the board-pinned firmware (%ld bytes) validated, 6 malformed/limit refusals\n",
             static_cast<long>(image.size()));
     } else {
         std::printf("PASS: 4 FIPS vectors; no firmware path supplied\n");

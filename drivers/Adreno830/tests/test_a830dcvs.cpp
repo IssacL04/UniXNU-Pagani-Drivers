@@ -921,6 +921,57 @@ static void testAnnibale()
     adreno830_profile_value=A830ProfileDesign;
 }
 
+static void testAnnibaleThermalTarget()
+{
+    adreno830_profile_value=A830ProfileAnnibale;
+    A830DcvsConfig c;c.initialLevel=1;c.initialBus=2;c.maxLevel=9;c.minMhz=342;
+    c.thermalTargetGiven=true;c.thermalTargetDeci=850;
+    boot(c);
+    CHECK(gDcvs.ceiling()==7 && gDcvs.level()==1);
+    temperature(700);steps(100,990);
+    CHECK(gDcvs.ceiling()==9 && gDcvs.level()==9 && !gDcvs.stats().thermalHot);
+    CHECK(!gStatus.thermal.empty() && gStatus.thermal.back()[0]==850);
+    for(const auto &vote:gOps.votes)CHECK(!(vote.second&0xffff0000u));
+    steps(100,0,false);
+    CHECK(gDcvs.level()==3);   /* idle floor 342 MHz */
+    temperature(850);steps(100,990);
+    CHECK(gDcvs.ceiling()==9 && gDcvs.level()==9);
+    temperature(860);
+    unsigned n=0;
+    while(gDcvs.ceiling()==9 && n++<40)step(990);
+    CHECK(gDcvs.ceiling()==8 && gDcvs.level()==8);
+    steps(64,990);
+    CHECK(gDcvs.ceiling()==6 && gDcvs.level()==6 && gDcvs.stats().limiting);
+    temperature(820);steps(200,990);
+    CHECK(gDcvs.ceiling()==6);   /* hysteresis band holds */
+    temperature(790);steps(120,990);
+    CHECK(gDcvs.ceiling()==6);
+    steps(20,990);
+    CHECK(gDcvs.ceiling()==7);
+    steps(260,990);
+    CHECK(gDcvs.ceiling()==9);
+    temperature(1050);step(990);
+    CHECK(gDcvs.ceiling()==4 && gDcvs.level()==4 && gDcvs.stats().emergency);
+    temperature(1000);steps(100,990);
+    CHECK(gDcvs.ceiling()==4 && gDcvs.stats().emergency);
+    temperature(999);steps(33,990);
+    CHECK(gDcvs.ceiling()==5 && !gDcvs.stats().emergency);
+    steps(32,990);
+    CHECK(gDcvs.ceiling()==6);
+    boot(c,false);steps(100,990);
+    CHECK(gDcvs.ceiling()==7 && gDcvs.level()==7 && gDcvs.stats().zone==Sm8750ThermalUnknown);
+    boot(c);steps(100,990);
+    for(unsigned s=1;s<=8;++s)gTsens[s]&=~(1u<<21);
+    steps(Sm8750ThermalInvalidLimit+1,990);
+    CHECK(gDcvs.ceiling()==7 && gDcvs.level()==7);
+    boot(c);gOps.fail["perfVote"]=kIOReturnTimeout;steps(3,990);
+    CHECK(gDcvs.stats().votesStopped && gDcvs.stats().voteFailures==1 && gDcvs.level()==1);
+    const unsigned attempts=gOps.count("perfVote");
+    steps(200,990);
+    CHECK(gOps.count("perfVote")==attempts);
+    adreno830_profile_value=A830ProfileDesign;
+}
+
 /* pagani-gpu-maxlevel (A830DcvsConfig::maxLevel; in the annibale profile S0 then hands over the whole DT table, as kTable
  * here): the knob ceiling is GMU level n, beyond the table its top; an explicit pagani-gpu-dcvs-max lowers it; the ACD-off
  * 734 MHz ceiling and the thermal rules stay. The governor is the one above: at 99 % busy 160 -> 342 -> 607 -> 734 MHz in
@@ -1080,6 +1131,7 @@ int main()
     testUnderruns();
     testServiceAndStatus();
     testAnnibale();
+    testAnnibaleThermalTarget();
     testMaxLevel();
     adreno830_profile_value=A830ProfileDesign;
     testScreen();
@@ -1097,7 +1149,8 @@ int main()
                 "pressure, adreno830_thermal_state and adreno830_cpu_hint), fixed "
                 "mode, votes on change, sleep without MMIO, TE windows, underrun floor and bus-max, watchdog, status; "
                 "annibale profile: 342 MHz unless pagani-gpu-dcvs-max, 160 MHz at 70 C or unreadable until below 60 C, bw "
-                "without 0xFFFF0000, an unacknowledged vote ends the changes; pagani-gpu-maxlevel: %u ceiling cases (ramp "
+                "without 0xFFFF0000, an unacknowledged vote ends the changes; explicit ttarget selects the thermal loop "
+                "with a 342 MHz idle floor, 85 C target and 734 MHz ceiling; pagani-gpu-maxlevel: %u ceiling cases (ramp "
                 "160/342/607/734 MHz with the DT bus, level n, the top beyond the table under ACD off, dcvs-max, thermal "
                 "hold, fixed mode, design); the screen rule through the service thread (PaganiPanel's word, dark touches "
                 "ignored, no window polling while dark, the display's refresh tick wakes it at the touch level) (%u checks)\n",

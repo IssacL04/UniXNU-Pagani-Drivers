@@ -26,11 +26,10 @@ IOReturn NativeAdrenoGmuContext::bringUp(const NativeAdrenoGmuContextConfig &con
     step(Allocate);
     unsigned bits=config.output_bits?config.output_bits:NativeAdrenoSmmuOutputBits(programmer->id2);
     if(bits>40)bits=40;
-    output_bits_=bits;report->output_bits=bits;report->table_pages=TablePages;
+    output_bits_=bits;report->output_bits=bits;
     if(!bits)status=kIOReturnUnsupported;
     /* Lower region 0..2 GiB: the PREALLOC ranges (0x4000.., 0x100000.., 0x200000.., 0x300000..), the persistent, log and HFI
      * areas at 0x60000000 (ARCHITECTURE 4.7.2) all lie in it. */
-    if(!status)status=tables_.allocate(TablePages*0x1000,bits,true,TablePages*0x1000);
     if(!status) {
         step(Prepare);
         status=smmu_.prepare(&tables_,0,0,GmuContextApertureBytes,GmuContextApertureBytes/4096,config.bank,config.asid,4000,bits);
@@ -61,6 +60,7 @@ IOReturn NativeAdrenoGmuContext::bringUp(const NativeAdrenoGmuContextConfig &con
         step(Ready);
         ready_=true;
     }
+    report->table_pages=uint32_t(tables_.pageCount());
     report->status=status;
     return status;
 }

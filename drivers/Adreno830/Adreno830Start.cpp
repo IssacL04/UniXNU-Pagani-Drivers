@@ -2250,6 +2250,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     config.maxGiven=(b->flags&(1u<<Adreno830KnobDcvsMax))!=0;
     config.maxLevel=uint8_t(b->knobs.maxlevel);   /* pagani-gpu-maxlevel: the ceiling level (S0 checked <= 16) */
     config.thermalTargetDeci=int32_t(b->knobs.ttarget)*10;   /* pagani-gpu-ttarget (S0 checked 50..100 C) */
+    config.thermalTargetGiven=(b->flags&(1u<<Adreno830KnobTtarget))!=0;
     config.fixedLevel=uint8_t(b->knobs.perf);
     config.acd=d->acd_running;   /* P3 (pagani-gpu-acd=1): the AOP took val 1 and the GMU acknowledged the ACD table */
     config.abVote=d->hfi.abSupported();

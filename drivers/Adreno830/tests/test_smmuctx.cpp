@@ -53,8 +53,7 @@ int main()
     const uint64_t base=UINT64_C(0xffffffff00000000)+0x10000;
     /* Prepare: an upper and a lower region; refusals touch nothing. */
     {
-        NativeAdrenoMemory tables;
-        CHECK(tables.allocate(32*4096,40,true,32*4096)==kIOReturnSuccess);
+        NativeAdrenoTablePages tables;
         NativeAdrenoSmmuContext context;
         const NativeAdrenoSmmuProgrammer p=programmer();
         const ArmSmmu4KStream s{0,0};
@@ -72,7 +71,7 @@ int main()
         CHECK(bad.prepare(&tables,1,base+1,0x4000,8,2,1,1000)==kIOReturnBadArgument);
         CHECK(bad.prepare(&tables,1,base,0,8,2,1,1000)==kIOReturnBadArgument);
         CHECK(bad.prepare(&tables,1,base,0x4000,0,2,1,1000)==kIOReturnBadArgument);
-        CHECK(bad.prepare(&tables,1,base,0x4000,(size_t(1)<<20)+1,2,1,1000)==kIOReturnBadArgument);
+        CHECK(bad.prepare(&tables,1,base,0x4000,NativeAdrenoSmmuContext::MaxLeaves+1,2,1,1000)==kIOReturnBadArgument);
         CHECK(bad.prepare(&tables,1,base,0x4000,8,64,1,1000)==kIOReturnBadArgument);
         CHECK(bad.prepare(&tables,1,base,0x4000,8,2,0,1000)==kIOReturnBadArgument);   /* ASID 0 */
         CHECK(bad.prepare(&tables,1,base,0x4000,8,2,0x10000,1000)==kIOReturnBadArgument);
@@ -85,8 +84,8 @@ int main()
     /* The 13T order: claim (steps 1-2), program (3-14) with the kit's image, route (15-16); LPAC added on the enabled bank;
      * observe, binding; disable faults the streams before the bank goes off. */
     {
-        NativeAdrenoMemory tables,guard;
-        CHECK(tables.allocate(1027*4096,36,true,1027*4096)==kIOReturnSuccess && guard.allocate(4096,36,true,4096)==kIOReturnSuccess);
+        NativeAdrenoTablePages tables;NativeAdrenoMemory guard;
+        CHECK(guard.allocate(4096,36,true,4096)==kIOReturnSuccess);
         NativeAdrenoSmmuContext context;
         CHECK(context.prepare(&tables,0,0,0x80000000,size_t(1)<<19,0,1,1000,36)==kIOReturnSuccess);
         CHECK(context.setUpperGuard(guard.spans()[0].physical+1)==kIOReturnBadArgument);
@@ -100,7 +99,7 @@ int main()
         CHECK(context.program(&p,&gpu,1)==kIOReturnSuccess && context.programmed());
         CHECK(rec.log=="c0:0/0 p0 ");
         CHECK(rec.image.tcr==0x80803520 && rec.image.tcr2==0x38011 && rec.image.cbar==0x1F300 && rec.image.cba2r==1);
-        CHECK(rec.image.ttbr0==(uint64_t(1)<<48|tables.spans()[0].physical) && rec.image.mair0==0xFF44 && rec.image.sctlr==0x1167);
+        CHECK(rec.image.ttbr0==(uint64_t(1)<<48|tables.pagePhysical(0)) && rec.image.mair0==0xFF44 && rec.image.sctlr==0x1167);
         CHECK(rec.ttbr1==(uint64_t(1)<<48|guard.spans()[0].physical));
         CHECK(context.setUpperGuard(0)==kIOReturnNotReady && context.programReport()->context_offset==0x20000);
         CHECK(context.addStream({3,1})==kIOReturnBadArgument);   /* not attached yet */
@@ -124,14 +123,13 @@ int main()
     }
     /* The GMU bank: TTBR1 0 without a guard. */
     {
-        NativeAdrenoMemory tables;
-        CHECK(tables.allocate(1027*4096,36,true,1027*4096)==kIOReturnSuccess);
+        NativeAdrenoTablePages tables;
         NativeAdrenoSmmuContext context;
         CHECK(context.prepare(&tables,0,0,0x80000000,size_t(1)<<19,2,3,1000,36)==kIOReturnSuccess);
         NativeAdrenoSmmuProgrammer p=programmer();
         const ArmSmmu4KStream gmu{1,5};
         CHECK(context.program(&p,&gmu,1)==kIOReturnSuccess && rec.log=="c2:1/5 p2 " && !rec.ttbr1);
-        CHECK(rec.image.ttbr0==(uint64_t(3)<<48|tables.spans()[0].physical));
+        CHECK(rec.image.ttbr0==(uint64_t(3)<<48|tables.pagePhysical(0)));
         rec.log.clear();
         ++cases;
     }
@@ -140,8 +138,7 @@ int main()
      * is an error. */
     {
         for(unsigned which=0;which<5;++which) {
-            NativeAdrenoMemory tables;
-            CHECK(tables.allocate(32*4096,40,true,32*4096)==kIOReturnSuccess);
+            NativeAdrenoTablePages tables;
             NativeAdrenoSmmuContext context;
             CHECK(context.prepare(&tables,0,0x60000000,0x8000,8,1,2,1000,36)==kIOReturnSuccess);
             NativeAdrenoSmmuProgrammer p=programmer();

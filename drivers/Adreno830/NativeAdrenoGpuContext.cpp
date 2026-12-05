@@ -42,24 +42,13 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
     if(bits>40)bits=40;
     output_bits_=bits;report->output_bits=bits;
     if(!bits)status=kIOReturnUnsupported;
-    /* pagani-gpu-va: 16 GiB (8209 table pages, a 34-bit input) by default for 32 client windows, 4 GiB (2053), 2 GiB (1027) as the old
-     * fallback (ARCHITECTURE 4.6.1, 6.2). 16 GiB needs IDR2.UBS of 34 bits or more and a 32 MiB contiguous table pool; without either
-     * the context takes the 4 GiB aperture, and the publish shell the 4 GiB windows (apertureBytes()). */
+    /* The aperture needs only its root initially; intermediate tables follow mappings. */
     const bool wide=config.aperture_gib==16 && smmuInputBits(programmer->id2)>=34;
     aperture_=config.aperture_gib==2?uint64_t(GpuApertureBytes2G):wide?uint64_t(GpuApertureBytes16G):uint64_t(GpuApertureBytes);
-    size_t pages=config.aperture_gib==2?TablePages2G:wide?TablePages16G:TablePages;
     /* The BO pool first, while the VM still has long contiguous runs (normally the orchestrator reserved it before CB2; then this
      * only reports it). Not fatal: without it each BO is scattered and changes its own pages' attribute. */
     if(!status && config.pool_mib)
         status=NativeAdrenoMemory::reservePoolBestEffort(bits,config.pool_mib,16,config.write_combined_pool,&pool_mib_);
-    if(!status) {
-        status=tables_.allocate(pages*0x1000,bits,true,pages*0x1000);
-        if(status && wide && !tables_.quarantined()) {
-            aperture_=GpuApertureBytes;pages=TablePages;
-            status=tables_.allocate(pages*0x1000,bits,true,pages*0x1000);
-        }
-    }
-    report->table_pages=uint32_t(pages);
     if(!status)status=NativeAdrenoPrepareGuardTable(&guard_,bits);
     /* The kernel buffers: contiguous, zeroed, then write-combined for every CPU mapping (barriers only from here on). */
     for(unsigned i=0;!status && i<GpuBufferCount;++i) {
@@ -114,6 +103,7 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
         ready_=true;
         board_gpu_context=this;
     }
+    report->table_pages=uint32_t(tables_.pageCount());
     report->status=status;
     return status;
 }

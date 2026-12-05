@@ -119,3 +119,10 @@ __attribute__((unused)) static uint32_t record_at(const uint8_t *at, unsigned *l
     *length = RAMOOPS_LOG_HEADER_BYTES + n + 1;
     return seq;
 }
+
+static char log_row[200];
+void boot_progress_io_row(unsigned device, const char *text)
+{
+    assert(device == PAGANI_IO_LOG);
+    snprintf(log_row, sizeof log_row, "%s", text);
+}

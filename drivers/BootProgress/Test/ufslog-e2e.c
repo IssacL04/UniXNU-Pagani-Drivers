@@ -3,6 +3,7 @@
 // NativeUfs's log interface left to be linked in, so a run goes from a record down to the blocks of a model LUN through the real functions.
 #define RAMOOPS_LOG_TEST 1
 #define UFS_LOG_TEST 1
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

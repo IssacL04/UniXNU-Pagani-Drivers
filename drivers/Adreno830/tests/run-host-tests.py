@@ -33,13 +33,13 @@ SUBMIT = CORE + ['NativeAdrenoVm.cpp', 'NativeAdrenoRing.cpp', 'NativeAdrenoSubm
 KNOWN = {
     'test_memory': (['NativeAdrenoMemory.cpp'], [],
         'PASS: 18 allocation profiles, 16 allocation/cache/lifetime failure controls, 20 argument/CPU refusal controls', ''),
-    'test_smmu_memory': (CORE, ['smmu'], 'PASS: 34 native allocator/table-pool bindings and 4 capacity/scatter/publication/'
+    'test_smmu_memory': (CORE, ['smmu'], 'PASS: 34 on-demand root bindings and 4 allocation/metadata/publication/'
         'ownership refusals; no hardware context enabled', ''),
     'test_vm_alias': ([], [], 'PASS: physical alias index 2048 oracle profiles / 524288 queries; 65536 reversed spans and '
         'exact gap boundaries', ''),
     'test_vm': (CORE + ['NativeAdrenoVm.cpp'], ['smmu'],
         'PASS: VM over the A830 programmer: attach proves regions and routes once, 200 map/unmap rounds under pending faults '
-        'never poison, per-buffer fence unmap, 64-bit TLBIVAL, 4 GiB (2053), 2 GiB (1027) and 16 GiB (8209, BOs across and past 4 GiB) apertures with reserved windows, '
+        'never poison, per-buffer fence unmap, 64-bit TLBIVAL, 4 GiB, 2 GiB and 16 GiB (on-demand tables, BOs across and past 4 GiB, allocation rollback) apertures with reserved windows, '
         '13 coherence-policy checks, coherent table walk, 3 poisoning paths, kit-stream attach, 600 locked concurrent '
         'transactions', 'M2/M7/M10'),
     'test_ring': (['NativeAdrenoRing.cpp'], ['pm4'],
@@ -83,7 +83,7 @@ KNOWN = {
         'after, LPAC on the enabled bank, TTBR1 guard as ASID|table, fault before disable, 5 poisoning failures', 'M2'),
     # test_gmuctx includes ../A830Smmu.cpp itself: A830Smmu.cpp must not be listed here.
     'test_gmuctx': (CORE + ['NativeAdrenoVm.cpp', 'NativeAdrenoGmuMemory.cpp', 'NativeAdrenoSmmuContext.cpp',
-                    'NativeAdrenoGmuContext.cpp'], ['smmu', 'mmio'],
+                    'NativeAdrenoGmuContext.cpp'], ['smmu'],
         'PASS: 5 GMU context cases with the A830Smmu programmer (CB2, slot 1, SID 5, ASID 3) over the hypervisor-emulated '
         'SMMU model: complete bring-up with the GMU memory mapped, moved slot, dropped TCR write, map-hook failure, refusals',
         'M2/M3'),
@@ -166,7 +166,8 @@ class Runner:
         c_sources = [s for s in sources if s.suffix == '.c']
         cpp_sources = [s for s in sources if s.suffix == '.cpp']
         objects = list(self.host_objects(kinds))
-        includes = self.includes + ['-I', self.kits / 'ArmSmmu4K', '-I', self.kits / 'AdrenoPM4', '-I', ROOT / 'platform/sm8750']
+        includes = self.includes + ['-I', self.kits / 'ArmSmmu4K', '-I', self.kits / 'AdrenoPM4',
+                                    '-I', self.kits / 'AdrenoFirmware', '-I', ROOT / 'platform/sm8750']
         if test.suffix == '.c' and not cpp_sources:
             command = [*CC, '-std=c11', *FLAGS, '-I', ROOT / 'platform/sm8750', '-I', TESTS, test, *c_sources,
                        '-o', binary]
@@ -210,11 +211,12 @@ class Runner:
         print(f'{label}: {lines[-1]}')
 
 
-def discovered_sources(test):
+def discovered_sources(test, unixnu):
     text = test.read_text(errors='replace')
     directive = re.search(r'host-test:\s*([^\n*]+)', text)
     if directive:
-        return [ROOT / item for item in directive.group(1).split()]
+        return [unixnu / item.removeprefix('../UniXNU/') if item.startswith('../UniXNU/') else ROOT / item
+                for item in directive.group(1).split()]
     name = test.stem.removeprefix('test_')
     if name.startswith('sm8750_'):
         token = name.removeprefix('sm8750_').replace('_', '')
@@ -260,7 +262,7 @@ def main():
             sources, kinds, expected, note = KNOWN[name]
             sources = [ROOT / s for s in sources]
         else:
-            sources, kinds, expected, note = discovered_sources(test), ['smmu', 'pm4'] if test.suffix == '.cpp' else [], None, 'discovered'
+            sources, kinds, expected, note = discovered_sources(test, args.unixnu), ['smmu', 'pm4'] if test.suffix == '.cpp' else [], None, 'discovered'
         binary, error = runner.build(name, test, sources, kinds)
         if not binary:
             runner.failures.append(f'{name}: build failed\n{error[-3000:]}')
@@ -284,7 +286,7 @@ def main():
                 runner.failures.append(f'test_sha256: {path} missing')
                 continue
             runner.check(name, binary,
-                         f'PASS: 4 FIPS vectors and the pinned GMU firmware ({pin["bytes"]} bytes) validated, 6 malformed/limit refusals',
+                         f'PASS: 4 FIPS vectors and the board-pinned firmware ({pin["bytes"]} bytes) validated, 6 malformed/limit refusals',
                          [path, pin['sha256']], label=f'test_sha256 {file}')
     if not args.names:
         tree = args.tree or find_tree(args.unixnu)

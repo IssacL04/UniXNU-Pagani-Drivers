@@ -53,13 +53,13 @@ int main()
         CHECK(context.bringUp(config,progress,&report)==kIOReturnSuccess && context.ready());
         CHECK(report.step==NativeAdrenoGmuContext::Ready && report.status==kIOReturnSuccess && step_count==7);
         for(unsigned i=0;i<7;++i)CHECK(steps[i]==i+1);
-        CHECK(report.output_bits==36 && report.table_pages==1027 && report.streams==1 && report.spans==2);
+        CHECK(report.output_bits==36 && report.table_pages==context.tables().pageCount() && report.table_pages<10 && report.streams==1 && report.spans==2);
         CHECK(report.program.mismatch==0 && report.program.got.sctlr==0x167 && report.program.got.tcr2==0x38071);
         CHECK(report.program.want.tcr==0x80803520 && report.program.want.ttbr1==0 && report.program.context_offset==cb2);
         CHECK(model.at(0x800+4)==0x80000005 && model.at(0xC00+4)==0x302 && model.at(cb2)==0x167 && model.at(cb2+4)==0x303);
-        CHECK(model.at64(cb2+0x20)==(uint64_t(3)<<48|context.tables().spans()[0].physical) && model.at64(cb2+0x28)==0);
+        CHECK(model.at64(cb2+0x20)==(uint64_t(3)<<48|context.smmu().arena()->config.table_physical) && model.at64(cb2+0x28)==0);
         CHECK(model.at(cb2+0x30)==0x80803520 && model.at(0x1000+8)==0x1F300 && model.at(0x1800+8)==1);
-        CHECK(context.tables().spans()[0].physical+0x1000*NativeAdrenoGmuContext::TablePages<=(UINT64_C(1)<<36));
+        CHECK(context.smmu().arena()->config.table_physical+0x1000<=(UINT64_C(1)<<36));
         CHECK(context.vm() && context.vm()->objectCount()==2 && context.vm()->bank()==2 && !context.vm()->poisoned());
         CHECK(model.aborts==0 && model.violations==0);
         CHECK(context.bringUp(config,nullptr,&report)==kIOReturnBusy);   /* one attempt per object */

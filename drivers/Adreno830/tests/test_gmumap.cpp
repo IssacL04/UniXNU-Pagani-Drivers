@@ -44,7 +44,7 @@ int main()
 {
     /* A GMU-only context: lower region covering the whole 0..2 GiB GMU space, no upper region; the context owns the table
      * pool (NativeAdrenoGmuContext), so the GMU memory plan has none. */
-    NativeAdrenoMemory tables;
+    NativeAdrenoTablePages tables;
     ArmSmmu4KLiveArena arena;
     ArmSmmu4KLiveState state{};
     ArmSmmu4KLiveVisibility visibility;
@@ -55,14 +55,13 @@ int main()
     mmio[0x24/4]=0x40000010;mmio[0x28/4]=0x1433;mmio[0]=0x436;
     for(unsigned i=0;i<8;++i)mmio[(0xc00+4*i)/4]=0x20000;
     mmio[0x800/4]=1u<<31|9;mmio[0xc00/4]=3;
-    CHECK(tables.allocate(1027*4096,40,true,1027*4096)==kIOReturnSuccess);
     CHECK(NativeAdrenoPrepareSmmuMemory(&tables,32,40,0,GmuApertureBytes,0,size_t(1)<<19,
         &arena,&state,&visibility)==kIOReturnSuccess);
-    CHECK(state.tables.table_pages==1027);
+    CHECK(state.tables.table_pages==1);
     context=(ArmSmmu4KContextConfig){.lower=&arena.config,.upper=nullptr,
         .lower_tables=&state.tables,.upper_tables=nullptr,.id0=mmio[0x20/4],
         .id2=mmio[0x28/4],.asid=3,.coherent_walk=1,.stall_on_fault=0,
-        .continue_after_fault=1};
+        .continue_after_fault=1,.ttbr0_switched=0};
     ArmSmmu4KContextConfig actual=context;
     CHECK(ArmSmmu4KEncodeContext(&actual,&image)==ArmSmmu4KSuccess);
     mmio[0x1008/4]=image.cbar;mmio[0x1808/4]=image.cba2r;

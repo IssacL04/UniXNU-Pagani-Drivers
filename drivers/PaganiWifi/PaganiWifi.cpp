@@ -5,7 +5,7 @@
 // MSI set-up, the iMSI interrupt on SPI 141, the stack's platform callbacks (lx_platform, nw_board: pNow, pLog, hAlloc, pDmaAlloc,
 // pFwGet, pCfgRead, pMsiTarget, ...), publishMac and netStart. The 13T's facts (PaganiWifiTables.h) replace the SM8550/WCN7850 ones;
 // the power-up sequence is WifiBringup.cpp, the MHI loader WifiMhiLoad.c, the firmware sources WifiFirmware.c, the DMA window
-// WifiDma.c (low memory outside XNU's window on a pass-through SMMU stream, where sheng has a 32-bit stage 1 window), the PMIC
+// WifiDma.c (the physical pool mapped into a 32-bit SMMU window), the PMIC
 // accesses WifiPmic.c; the RPMh votes go through
 // the Adreno830 SM8750 platform layer (Sm8750Rpmh, its DRV-2 lock word) like PaganiAdsp's.
 //
@@ -30,6 +30,12 @@
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <sys/kern_control.h>
+#include <IOKit/IOLocks.h>
+#include <kern/cpu_data.h>
+#include <sys/kpi_mbuf.h>
+#include <sys/socket.h>
+#include <kern/sched_prim.h>
 #include <sys/fcntl.h>
 #include <sys/vnode.h>
 #include <vm/memory_types.h>
@@ -46,11 +52,13 @@ extern "C" {
 #include "WifiRddm.h"
 #include "WifiUtil.h"
 #include "nw_abi.h"
+#include "nw_control_endpoint.h"
 }
 #include "PaganiWifiTables.h"
 #include "WifiBringup.h"
-#define NATIVE_UFS_SM8750 1
-#include "SmmuTakeover.h"
+#include "../BootProgress/PeripheralStatus.h"
+#include "WifiSmmuWindow.h"
+#include "AppsSmmuLock.h"
 
 // The statically linked kernel refuses undefined weak references: providers that may be absent get weak defaults here (the same
 // ones PaganiAdsp carries), and so does the Ath12kWifi stack, so that stages 1 to 5 link and run without it. The stack's own
@@ -58,6 +66,7 @@ extern "C" {
 #define PW_NO_STACK 0x4e4f5f535441434bull   /* "NO_STACK" */
 extern "C" {
 __attribute__((weak)) void boot_progress_trace(const char *) {}
+__attribute__((weak)) void boot_progress_io_row(unsigned, const char *) {}
 __attribute__((weak)) int native_ufs_part_find(const char *, uint32_t *, uint64_t *, uint64_t *) {return 0;}
 __attribute__((weak)) int native_ufs_part_read(uint32_t, uint64_t, uint32_t, void *) {return 0;}
 __attribute__((weak)) int native_ufs_part_status(void) {return -1;}
@@ -77,6 +86,17 @@ __attribute__((weak)) int nw_wifi_bss_count(void) {return 0;}
 __attribute__((weak)) int nw_wifi_bss_get(int, struct nw_bss_info *) {return -1;}
 __attribute__((weak)) int nw_wifi_connect(const uint8_t *, size_t, const uint8_t *, const char *, size_t) {return -78;}
 __attribute__((weak)) void nw_wifi_disconnect(void) {}
+__attribute__((weak)) void nw_wifi_power(int) {}
+__attribute__((weak)) void nw_wifi_set_platform(const struct lx_platform *) {}
+__attribute__((weak)) void nw_wifi_irq_mode(int) {}
+__attribute__((weak)) void nw_wifi_irq_pending(uint32_t) {}
+__attribute__((weak)) void nw_wifi_poll(void) {}
+__attribute__((weak)) unsigned nw_wifi_wait_ms(unsigned maximum) {return maximum;}
+__attribute__((weak)) int nw_wifi_control_transport_set(const struct nw_control_transport *) {return NW_CONTROL_NOT_READY;}
+__attribute__((weak)) int nw_wifi_control_attach(uint64_t *) {return NW_CONTROL_NOT_READY;}
+__attribute__((weak)) void nw_wifi_control_detach(uint64_t) {}
+__attribute__((weak)) int nw_wifi_control_receive(uint64_t, size_t, int (*)(void *, void *, size_t), void *) {return NW_CONTROL_NOT_READY;}
+__attribute__((weak)) void nw_wifi_control_writable(uint64_t) {}
 __attribute__((weak)) int nw_wifi_tx(const uint8_t *, size_t) {return -78;}
 __attribute__((weak)) void nw_wifi_status_get(struct nw_wifi_status *st) {if (st) bzero(st, sizeof *st);}
 __attribute__((weak)) void nw_wifi_tx_reasons(char *text, int size) {if (text && size > 0) text[0] = 0;}
@@ -110,6 +130,8 @@ enum : uint32_t {
 
 volatile int32_t *const st = pagani_wifi_status;
 Bringup gB;
+char gText[256][112];
+volatile uint32_t gTextN;
 uint64_t nowMs()
 {
     uint64_t ns = 0;
@@ -138,10 +160,47 @@ void traceKv(const char *what, const char *key1, int64_t v1, const char *key2 = 
     if (key2) pw_text_kx(&t, key2, uint64_t(v2));
     trace(line);
 }
+bool has(const char *s, const char *w);
+void statusRow()
+{
+    char line[68];
+    if (st[0] == -kStepLinkUp)
+        snprintf(line, sizeof line, "WIFI s%d e%d d%x/%x ph%x sl%d rf%d", st[0], st[1],
+                 gB.portDebug0, gB.portDebug1, gB.pcsStatus, gB.sleepClock, gB.refClockRc);
+    else if (st[29])
+        snprintf(line, sizeof line, "WIFI s%d e%d pm%d p%x a%d", st[0], st[1], st[29], unsigned(st[30]), st[31]);
+    else if (st[0] == PaganiWifiStepStackUp && st[18] < 4 && gTextN) {
+        uint16_t faults[256];
+        unsigned faultCount = 0;
+        if (st[27]) {
+            const uint32_t stored = gTextN < 256 ? gTextN : 256;
+            for (uint32_t i = 0; i < stored; ++i) {
+                const uint16_t index = (gTextN - stored + i) % 256;
+                if (has(gText[index], " rddm ")) faults[faultCount++] = index;
+            }
+        }
+        const uint32_t count = faultCount ? faultCount : (gTextN < 12 ? gTextN : 12);
+        const unsigned page = unsigned(nowMs() / 3000 % (count * 3));
+        const char *text = gText[faultCount ? faults[page / 3] : (gTextN - 1 - page / 3) % 256];
+        for (unsigned n = 0; n < 2; ++n) {
+            const char *space = strchr(text,' ');
+            if (!space) break;
+            text = space + 1;
+        }
+        const size_t length = strlen(text), offset = (page % 3) * 44;
+        snprintf(line, sizeof line, "WIFI f%d %c%02u%c %.44s", st[18], faultCount ? 'R' : 'L', page / 3 + 1, 'a' + page % 3,
+                 text + (offset < length ? offset : length));
+    }
+    else
+        snprintf(line, sizeof line, "WIFI s%d e%d fw%d net%d mac%x irq%u", st[0], st[1] ? st[1] : st[22],
+                 st[18], st[23], unsigned(st[28]), unsigned(st[13]));
+    boot_progress_io_row(PAGANI_IO_WIFI, line);
+}
 void setStep(int step, int error = 0)
 {
     st[0] = step;
     st[1] = error;
+    statusRow();
 }
 int fail(int step, int error, const char *what)
 {
@@ -331,8 +390,19 @@ bool spmiMapped()
 }
 int hwPmic(void *, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mode, uint16_t *mv)
 {
-    if (!spmiMapped()) return -14;
-    return pw_pmic_rail(&kSpmi, ppid, status, enable, mode, mv);
+    const bool mapped = spmiMapped();
+    const int rc = mapped ? pw_pmic_rail(&kSpmi, ppid, status, enable, mode, mv) : -14;
+    int owner = -1;
+    const int apid = mapped ? pw_spmi_find(&kSpmi, ppid, &owner) : -1;
+    st[29] = rc; st[30] = ppid; st[31] = apid;
+    if (rc) {
+        char line[160];
+        const uint32_t raw = apid >= 0 ? spmiObsRead(nullptr, uint32_t(apid) * 0x20 + 8) : 0;
+        snprintf(line, sizeof line, "[wifi] PMIC p%x a%d owner%d rc%d status%x ver%x count%u",
+                 ppid, apid, owner, rc, raw, spmiCore(nullptr,0), spmiCore(nullptr,4) & 0x7ffu);
+        trace(line);
+    }
+    return rc;
 }
 int hwSleepClock(void *, int write)
 {
@@ -381,7 +451,7 @@ int hwPdc(void *, const char *message)
     trace(line);
     return rc;
 }
-void hwLog(void *, const char *line) {trace(line);}
+void hwLog(void *, const char *line) {setStep(gB.step, gB.error); trace(line);}
 void hwQuiet(void *, unsigned on)
 {
     if (on) __atomic_fetch_or(&pagani_panel_probe_quiet, kQuietBit, __ATOMIC_RELEASE);
@@ -402,6 +472,8 @@ unsigned crumbMs()
 // the CPU and the endpoint see the same bytes whatever the bypass stream does to coherency ----
 PwDma *gDma;
 IOBufferMemoryDescriptor *gDmaBuffer;
+IOBufferMemoryDescriptor *gDmaTables;
+uint64_t gDmaPhysical;
 Window gDmaLow;
 void cleanToPoc(const void *start, size_t length)
 {
@@ -420,6 +492,7 @@ int dmaLow(uint64_t pa, unsigned mib)
     uint8_t *va = const_cast<uint8_t *>(gDmaLow.va);
     cleanToPoc(va, size_t(bytes));          // what UEFI's heap left in the caches must not be evicted over the endpoint's data later
     if (pw_dma_init(gDma, va, pa, uint32_t(bytes))) return -22;
+    gDmaPhysical = pa;
     st[10] = int32_t(mib);
     st[11] = int32_t(pa >> 12);
     traceKv("dma window, low memory", "bus", int64_t(pa), "bytes", int64_t(bytes));
@@ -454,6 +527,7 @@ int dmaWindow()
         for (uint64_t at = 0; at < bytes; at += PAGE_SIZE) pmap_set_cache_attributes(ppnum_t((pa + at) >> PAGE_SHIFT), VM_WIMG_WCOMB);
         if (pw_dma_init(gDma, va, pa, uint32_t(bytes))) {buffer->complete(); buffer->release(); continue;}
         gDmaBuffer = buffer;
+        gDmaPhysical = pa;
         st[10] = int32_t(mib);
         st[11] = int32_t(pa >> 12);
         traceKv("dma window, XNU memory above 4 GiB", "bus", int64_t(pa), "bytes", int64_t(bytes));
@@ -462,14 +536,19 @@ int dmaWindow()
     return -12;
 }
 
-// ---- the endpoint's stream in the apps SMMU: a pass-through bank, as NativeUfs gives the UFS stream (Sm8750Platform) ----
+// ---- a 32-bit device address window over the existing physical pool; no DDR-range TLV ----
+uint32_t cfgRd(uint32_t off);
+void cfgWr(uint32_t off, uint32_t value);
 uint32_t gSmmuBankPage;             // the stream's context bank, in pages from the SMMU's base (0: none yet)
 int smmuStream()
 {
-    if (!mapWindow(gSmmu, kAppsSmmu, kUfsSmmuMapBytes)) return fail(PaganiWifiStepSmmu, -14, "SMMU not mapped");
+    namespace iova = paganiwifi::iova;
+    AppsSmmuLock guard;
+    if (!guard.ready()) return fail(PaganiWifiStepSmmu, -16, "SMMU busy");
+    if (!mapWindow(gSmmu, kAppsSmmu, iova::kSmmuMapBytes)) return fail(PaganiWifiStepSmmu, -14, "SMMU not mapped");
     auto read = [](unsigned offset) {return rd(gSmmu, offset);};
     auto write = [](unsigned offset, uint32_t value) {wr(gSmmu, offset, value);};
-    const UfsSmmuPlan plan = planUfsSmmu(kSidEndpoint, gDma->bus, gDma->bytes, read);
+    const iova::Plan plan = iova::plan(kSidEndpoint, iova::kSmmuMapBytes, read);
     char line[160];
     PwText t;
     pw_text_start(&t, line, sizeof line);
@@ -483,14 +562,49 @@ int smmuStream()
     if (plan.error) {pw_text_char(&t, ' '); pw_text_str(&t, plan.error);}
     trace(line);
     if (plan.error) return fail(PaganiWifiStepSmmu, -1, plan.error);
-    const char *error = configureUfsSmmu(plan, kSidEndpoint, read, write);
-    if (error) return fail(PaganiWifiStepSmmu, -5, error);
-    gSmmuBankPage = plan.pages + plan.bank;
+    if (gDma->allocs || gDmaPhysical + gDma->bytes > (1ull << iova::kPaBits[plan.pasize]))
+        return fail(PaganiWifiStepSmmu, -22, "DMA window already in use or out of range");
+    gDmaTables = IOBufferMemoryDescriptor::withOptions(
+        IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), iova::kTableBytes, 4096);
+    if (!gDmaTables || gDmaTables->prepare() != kIOReturnSuccess)
+        return fail(PaganiWifiStepSmmu, -12, "SMMU table allocation");
+    IOByteCount contiguous = 0;
+    const uint64_t tablePa = gDmaTables->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
+    auto words = static_cast<uint64_t *>(gDmaTables->getBytesNoCopy());
+    iova::Window window;
+    if (!words || contiguous < iova::kTableBytes || !iova::buildWindow(window, words, words + 512, tablePa,
+            gDmaPhysical, gDma->bytes, iova::kIovaWindowBase))
+        return fail(PaganiWifiStepSmmu, -22, "SMMU table range");
+    for (uint64_t offset = 0; offset < gDma->bytes; offset += iova::kIovaBlockBytes)
+        if (iova::translate(window, iova::kIovaWindowBase + offset) != gDmaPhysical + offset)
+            return fail(PaganiWifiStepSmmu, -22, "SMMU table walk");
+    cleanToPoc(words, iova::kTableBytes);
+    // linkUp reset the endpoint; hold bus mastering off until the table and stream read back.
+    const uint32_t command = cfgRd(0x04) & 0xffffu;
+    cfgWr(0x04, command & ~4u);
+    if (cfgRd(0x04) & 4u) return fail(PaganiWifiStepSmmu, -5, "PCI bus master disable");
     uint64_t deadline = 0;
     clock_interval_to_deadline(100, kMillisecondScale, &deadline);
-    uint32_t status = 0;
-    if (!syncUfsSmmu(read, write, [&]() {return mach_absolute_time() >= deadline;}, status))
-        return fail(PaganiWifiStepSmmu, -110, "SMMU TLB sync");
+    iova::Readback rb = {};
+    const char *error = iova::apply(plan, kSidEndpoint, tablePa, read, write,
+        [&]() {return mach_absolute_time() >= deadline;}, &rb);
+    if (error) {
+        char diag[160];
+        snprintf(diag, sizeof diag, "[wifi] smmu cb sctlr=%x cba2r=%x cbar=%x tcr=%x tcr2=%x mair0=%x ttbr0=%x:%x fsr=%x",
+                 rb.sctlr, rb.cba2r, rb.cbar, rb.tcr, rb.tcr2, rb.mair0, rb.ttbr0Hi, rb.ttbr0Lo, rb.fsr);
+        trace(diag);
+        return fail(PaganiWifiStepSmmu, -5, error);
+    }
+    gSmmuBankPage = plan.pages + plan.bank;
+    gDma->bus = iova::kIovaWindowBase;
+    cfgWr(0x04, command);
+    {
+        char ok[160];
+        snprintf(ok, sizeof ok, "[wifi] SMMU window iova=0x%llx physical=0x%llx sctlr=%x tcr2=%x",
+                 static_cast<unsigned long long>(gDma->bus), static_cast<unsigned long long>(gDmaPhysical),
+                 rb.sctlr, rb.tcr2);
+        trace(ok);
+    }
     st[9] = int32_t(plan.slot | plan.bank << 16 | 0x80000000u);
     setStep(PaganiWifiStepSmmu);
     return 0;
@@ -639,7 +753,7 @@ void endpointMsi()
 
 // ---- the endpoint's MSIs as an interrupt: the root complex's iMSI receiver takes writes to MSI_ADDR (the DMA window's first page)
 // and raises SPI 141 (level); the handler clears the status and wakes the thread ----
-volatile uint32_t gMsiCount, gMsiBits, gMsiWake, gMsiEmpty;
+volatile uint32_t gMsiCount, gMsiBits, gMsiWake, gMsiEmpty, gMsiPending;
 volatile bool gMsiAttached;
 void msiIrq(void *)
 {
@@ -648,6 +762,7 @@ void msiIrq(void *)
     if (status) wr(d, kMsiIntrStatus, status);
     gMsiCount = gMsiCount + 1;
     gMsiBits = gMsiBits | status;
+    __atomic_fetch_or(&gMsiPending, status, __ATOMIC_RELEASE);
     gMsiEmpty = status ? 0 : gMsiEmpty + 1;
     if (gMsiEmpty > 100000) {   // a line with nothing to clear would storm: off, the thread polls
         wr(d, kMsiIntrEnable, 0);
@@ -821,26 +936,39 @@ bool boardMac(uint8_t m[6])
 void publishMac()
 {
     uint8_t m[6];
-    if (!boardMac(m)) return;
+    if (!boardMac(m)) {trace("[wifi] MAC unavailable: chosen unique-chip-id missing or zero"); return;}
+    st[28] = 1;
     if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
         if (!chosen->getProperty("mac-address-wifi0")) chosen->setProperty("mac-address-wifi0", m, sizeof m);
+        OSData *address = OSDynamicCast(OSData, chosen->getProperty("mac-address-wifi0"));
+        if (address && address->getLength() == sizeof m) st[28] |= 2;
         chosen->release();
     }
     if (IORegistryEntry *wlan = IORegistryEntry::fromPath("/arm-io/wlan", gIODTPlane)) {
         if (!wlan->getProperty("local-mac-address")) wlan->setProperty("local-mac-address", m, sizeof m);
+        OSData *address = OSDynamicCast(OSData, wlan->getProperty("local-mac-address"));
+        if (address && address->getLength() == sizeof m) st[28] |= 4;
         wlan->release();
     }
+    traceKv("MAC publication", "flags", st[28]);
+    statusRow();
 }
 
 // ---- the stack's platform (lx_platform) and board (nw_board) ----
 uint64_t pNow() {return nowMs();}
 void pSleep(unsigned ms) {IOSleep(ms);}
-void pPoll() {}
+void pPoll() {
+    nw_wifi_irq_mode(gMsiAttached);
+    const uint32_t pending=__atomic_exchange_n(&gMsiPending,0u,__ATOMIC_ACQ_REL);
+    if(pending)nw_wifi_irq_pending(pending);
+    nw_wifi_poll();
+}
+uint64_t pNowNs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns;}
+uint64_t pBootNs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_continuous_time(),&ns);return ns;}
+void pBusyDelayUs(unsigned us) {IODelay(us);}
 // Each line of the stack goes to a ring of its own; notices, warnings and errors (level 6 and below) also to the boot log, at most
 // PW_LOG_LINES of them (then only errors), pagani-wifi-log=7 adds the debug lines (WifiUtil.h PwLogGate), and a line equal to one of the
 // last sixteen is only counted.
-char gText[256][112];
-volatile uint32_t gTextN;
 uint32_t gLogRepeats, gLogOption;   // counters for the log; a race only loses a count
 PwLogGate gLogGate;
 void watchFaults(const char *text);
@@ -1183,13 +1311,100 @@ int stage5()
     return 0;
 }
 
+struct ControlClient {uint64_t session; uint32_t unit;};
+kern_ctl_ref gControlRef;
+IOLock *gControlLock;
+ControlClient *gControlClient;
+errno_t controlError(int status) {
+    switch (status) {
+        case NW_CONTROL_OK: return 0;
+        case NW_CONTROL_INVALID: return EINVAL;
+        case NW_CONTROL_BUSY: return EWOULDBLOCK;
+        case NW_CONTROL_NOT_READY: return ENXIO;
+        case NW_CONTROL_AUTH_FAILED: return EACCES;
+        case NW_CONTROL_TIMED_OUT: return ETIMEDOUT;
+        case NW_CONTROL_UNSUPPORTED: return EOPNOTSUPP;
+        case NW_CONTROL_NO_MEMORY: return ENOBUFS;
+        case NW_CONTROL_NOT_FOUND: return ENOENT;
+        case NW_CONTROL_STALE: return ESTALE;
+        default: return EIO;
+    }
+}
+errno_t controlConnect(kern_ctl_ref, sockaddr_ctl *address, void **information) {
+    auto *owner = static_cast<ControlClient *>(IOMalloc(sizeof(ControlClient)));
+    if (!owner) return ENOMEM;
+    const int status = nw_wifi_control_attach(&owner->session);
+    if (status) {IOFree(owner, sizeof(*owner)); return controlError(status);}
+    owner->unit = address->sc_unit;
+    IOLockLock(gControlLock); gControlClient = owner; IOLockUnlock(gControlLock);
+    *information = owner; return 0;
+}
+errno_t controlDisconnect(kern_ctl_ref, uint32_t, void *information) {
+    // XNU invokes disconnect after a failed connect, with no client context.
+    if (!information) return 0;
+    auto *owner = static_cast<ControlClient *>(information);
+    nw_wifi_control_detach(owner->session);
+    IOLockLock(gControlLock); if (gControlClient == owner) gControlClient = nullptr; IOLockUnlock(gControlLock);
+    IOFree(owner, sizeof(*owner)); return 0;
+}
+int controlReadMbuf(void *source, void *destination, size_t length) {
+    return mbuf_copydata(static_cast<mbuf_t>(source), 0, length, destination);
+}
+errno_t controlReceive(kern_ctl_ref, uint32_t, void *information, mbuf_t packet, int) {
+    auto *owner = static_cast<ControlClient *>(information);
+    const int status = nw_wifi_control_receive(owner->session, mbuf_pkthdr_len(packet), controlReadMbuf, packet);
+    mbuf_freem(packet); return controlError(status);
+}
+void controlReceived(kern_ctl_ref, uint32_t, void *information, int) {
+    nw_wifi_control_writable(static_cast<ControlClient *>(information)->session);
+}
+errno_t controlGetOption(kern_ctl_ref, uint32_t, void *information, int option, void *bytes, size_t *length) {
+    if (option != NW_CONTROL_GET_SESSION) return ENOPROTOOPT;
+    if (!length) return EINVAL;
+    if (!bytes || *length < sizeof(uint64_t)) {*length = sizeof(uint64_t); return EMSGSIZE;}
+    const uint64_t session = static_cast<ControlClient *>(information)->session;
+    memcpy(bytes, &session, sizeof(session)); *length = sizeof(session); return 0;
+}
+int controlSend(void *, uint64_t session, const void *bytes, size_t length) {
+    IOLockLock(gControlLock);
+    const bool active = gControlClient && gControlClient->session == session;
+    const uint32_t unit = active ? gControlClient->unit : 0;
+    IOLockUnlock(gControlLock);
+    if (!active) return NW_CONTROL_SEND_CLOSED;
+    // No adapter lock is held while the socket layer takes its own locks.
+    const errno_t result = ctl_enqueuedata(gControlRef, unit, const_cast<void *>(bytes), length, CTL_DATA_EOR);
+    if (!result) return NW_CONTROL_SEND_OK;
+    if (result == ENOBUFS || result == EWOULDBLOCK) return NW_CONTROL_SEND_AGAIN;
+    return NW_CONTROL_SEND_CLOSED;
+}
+void controlWake(void *) {pagani_wifi_wake();}
+int controlStart() {
+    if (gControlRef) return 0;
+    if (!gControlLock) gControlLock = IOLockAlloc();
+    if (!gControlLock) return ENOMEM;
+    kern_ctl_reg registration{};
+    snprintf(registration.ctl_name, sizeof(registration.ctl_name), "%s", NW_CONTROL_NAME);
+    registration.ctl_flags = CTL_FLAG_PRIVILEGED | CTL_FLAG_REG_EXTENDED;
+    registration.ctl_sendsize = 256 * 1024; registration.ctl_recvsize = 512 * 1024;
+    registration.ctl_connect = controlConnect; registration.ctl_disconnect = controlDisconnect;
+    registration.ctl_send = controlReceive; registration.ctl_getopt = controlGetOption; registration.ctl_rcvd = controlReceived;
+    const errno_t result = ctl_register(&registration, &gControlRef);
+    if (result) return result;
+    const nw_control_transport transport{nullptr, controlSend, controlWake};
+    const int status = nw_wifi_control_transport_set(&transport);
+    if (status) {ctl_deregister(gControlRef); gControlRef = nullptr; return controlError(status);}
+    return 0;
+}
+
 int stage6()
 {
     // the stack programs the endpoint's MSI capability and reads the PCI Express one through these offsets
     if (!gMsiCap || !gPcieCap) return fail(PaganiWifiStepStack, -19, "the endpoint lacks its MSI or PCI Express capability");
     if (!msiReachable()) return fail(PaganiWifiStepStack, -22, "32-bit MSI, DMA window above 4 GiB");
     if (int rc = firmwareReady()) return rc;
-    static const struct lx_platform plat = {pNow, pSleep, pPoll, pLog, pHalt, hAlloc, hFree, pDmaAlloc, pDmaFree, pDmaMap, pDmaSync, pFwGet};
+    static const struct lx_platform plat = {pNow, pSleep, pPoll, pLog, pHalt, hAlloc, hFree, pDmaAlloc, pDmaFree, pDmaMap, pDmaSync, pFwGet, pNowNs, pBootNs, pBusyDelayUs, _disable_preemption, _enable_preemption};
+    nw_wifi_set_platform(&plat);
+    if(int control=controlStart())return fail(PaganiWifiStepStack,control,"authentication control endpoint");
     static struct nw_board board;
     board.bar = const_cast<uint8_t *>(gBar.va);
     board.bar_len = size_t(gBar.size);
@@ -1203,6 +1418,7 @@ int stage6()
     st[12] = msiAttach();
     setStep(PaganiWifiStepStack);
     guard(gB, "stack");     // the stack's own chip resets are in nw_wifi_start
+    nw_wifi_irq_mode(gMsiAttached);
     const int r = nw_wifi_start(&plat, &board);
     if (r) return fail(PaganiWifiStepStack, r, "the stack did not start");
     const uint64_t holdEnds = nowMs() + kStackHoldMs;
@@ -1210,8 +1426,8 @@ int stage6()
     traceKv(gMsiAttached ? "stack started, MSI on SPI 141" : "stack started, polling", "msi", st[12]);
     // Runs on interrupts once the MSI line is attached: sleeps until the endpoint signals, a frame is queued or 10 ms pass; goes
     // round again at once while frames move; without the line it polls every millisecond.
-    uint64_t nextReport = 0;
-    for (uint64_t n = 0;; ++n) {
+    uint64_t nextReport = 0, nextStatus = 0;
+    for (;;) {
         const int busy = nw_wifi_step();
         if (gB.held && (nw_wifi_stats.stage >= 3 || nowMs() >= holdEnds)) letGo(gB);
         if (!gNetTried && nw_wifi_stats.stage >= 4) {   // once: a failed registration is reported, not retried every round
@@ -1219,19 +1435,21 @@ int stage6()
             netStart();
         }
         if (!busy) {
-            if (gMsiAttached) msiWait(10);
+            if (gMsiAttached) {const unsigned wait=nw_wifi_wait_ms(1000);if(wait)msiWait(wait);}
             else IOSleep(1);
         }
-        if ((n & 63) == 0) {
-            st[3] = int32_t((nowMs() - gStartMs) / 1000);
+        const uint64_t now = nowMs();
+        if (now >= nextStatus) {
+            nextStatus = now + 1000;
+            st[3] = int32_t((now - gStartMs) / 1000);
             st[13] = int32_t(gMsiCount);
             st[18] = int32_t(nw_wifi_stats.stage);
             st[19] = int32_t(nw_wifi_stats.scans);
             st[20] = int32_t(nw_wifi_stats.bss_seen);
             st[21] = int32_t(nw_wifi_stats.frames);
             st[22] = nw_wifi_stats.last_err;
+            statusRow();
         }
-        const uint64_t now = nowMs();
         if (now >= nextReport) {
             nextReport = now + 30000;
             char line[160];
@@ -1293,6 +1511,7 @@ extern "C" void pagani_wifi_start(void)
     if (stage < 1 || stage > 6) return;
     uint32_t expected = 0;
     if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    setStep(PaganiWifiStepThread);
     // Here and not on the thread: launchd and MobileGestalt look at the device tree once, long before the stack comes up.
     if (stage >= 6 && stackLinked()) publishMac();
     thread_t thread = nullptr;

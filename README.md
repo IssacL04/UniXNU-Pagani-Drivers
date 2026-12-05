@@ -20,10 +20,11 @@
 | `drivers/BootProgress` | 早期启动、控制台与 panic 显示诊断 |
 | `drivers/ShengPlatformPower` | 受限 PMGR 启动接口，保留现有类名和 ABI；不等于完整电源管理 |
 | `drivers/Stage7Probe` | 原版组件启动与显示交接诊断 |
+| `drivers/PaganiUsb` | 21H461 USB 2.0 设备模式候选，复用 AppleUSBXDCI/USBMux；ABI 和主机模型通过，实机 USB 2.0 枚举通过，配对待验证 |
 | `kits/NativePrelink` | 原版组件预链接、Mach-O 与 ABI 工具 |
 | `kits/PaganiVerifiedRoot` | 根卷策略与校验库 |
 
-这 14 个驱动／诊断目录与 2 个 kit 收录当前构建所需源码。第 63 版已确认八核在线与基本触摸，面板亮度和完整输入验收仍未完成；未纳入 Adreno、Metal、网络等模块。各版真机记录见设备仓库 README 和 STAGE6.md。
+上表列出启动链的主要模块，当前候选还集成 A830、Wi-Fi 等组件。各版构建与实机结果见设备仓库 README、UPSTREAM_PLAN.md 和 STAGE6.md。
 
 ## 使用和开发
 

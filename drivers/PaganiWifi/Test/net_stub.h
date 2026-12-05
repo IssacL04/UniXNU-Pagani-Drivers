@@ -14,7 +14,7 @@
 #include <vector>
 
 // ---- basic types ----
-typedef int kern_return_t, IOReturn, wait_result_t, OSReturn;
+typedef int kern_return_t, IOReturn, wait_result_t, OSReturn, errno_t;
 typedef unsigned int UInt32;
 typedef uint64_t user_addr_t;
 typedef void *task_t, *thread_t, *thread_call_param_t;

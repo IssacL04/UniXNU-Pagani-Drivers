@@ -17,6 +17,7 @@
 #include "lx_plat.h"
 #include "nw_board.h"
 #include "nw_wifi.h"
+#include "nw_control_endpoint.h"
 #include "linux/soc/qcom/qmi.h"
 #include "../out/ath12k-src/qmi.c"
 
@@ -25,8 +26,12 @@
 #define CHDBOFF_V 0x300
 #define ERDBOFF_V 0x600
 static u8 *g_bar; static u64 g_ms; static int g_stage;
-enum { P_NONE, P_HOST, P_SELF, P_LATE, P_STUCK, P_DEAD, P_NOCAL };
+enum { P_NONE, P_HOST, P_SELF, P_LATE, P_STUCK, P_DEAD, P_NOCAL, P_NOAUX, P_NOCAPS, P_AUXSTATE, P_SWITCHUNSUPPORTED, P_GRANTUNSUPPORTED, P_CALFAIL, P_MODEFAIL,
+       P_SWITCHFAIL, P_GRANTFAIL, P_SWITCHTIMEOUT, P_GRANTTIMEOUT, P_CALTIMEOUT, P_OFFFAIL, P_AUXFAIL, P_AUXTIMEOUT, P_CALUNSUPPORTED };
 static int g_peach;
+static int g_aux_requests, g_cal_reports, g_bad_cal_report, g_bad_host_caps, g_qdss_segs, g_qdss_done, g_bad_qdss;
+static int g_switches, g_grants, g_bad_antenna, g_ignored_ready;
+static u64 g_duplicate_due;
 static int g_resets, g_images, g_sessions, g_mem_requests, g_fw_ready, g_mode_off, g_mission, g_calibrations, g_restart_logged, g_cancel_logged, g_back_logged;
 static u32 g_cal_done[4]; static u64 g_mem_addr[4][2]; static u32 g_mem_sessions;
 static u64 g_cal_due, g_self_due, g_ready_due; static int g_global_reset, g_refused;
@@ -80,7 +85,66 @@ static void qmi_ind(u16 msg, const struct qmi_elem_info *ei, const void *st) {
   size_t len = 2048; void *b = qmi_encode_message(QMI_INDICATION, msg, &len, 0, ei, st); qrtr_send(1, SVC_PORT, 1, g_host_port, b, len); lx_free(b); }
 static void qmi_resp(u8 *req, size_t n) {
   (void)n; u16 txn = req[1] | req[2] << 8, msg = req[3] | req[4] << 8;
+  const int unsupported = (g_peach == P_SWITCHUNSUPPORTED && msg == NW_QMI_ANTENNA_SWITCH) ||
+                          (g_peach == P_GRANTUNSUPPORTED && msg == NW_QMI_ANTENNA_GRANT) ||
+                          (g_peach == P_CALUNSUPPORTED && msg == NW_QMI_CAL_REPORT);
+  int refuse = 0, silent = 0;
+  if (g_peach && msg == 0x5a) {
+    g_aux_requests++;
+    refuse = g_peach == P_AUXFAIL; silent = g_peach == P_AUXTIMEOUT;
+    if (refuse || silent) g_ready_due = g_ms + 100;
+  }
+  if (g_peach && msg == NW_QMI_QDSS_DOWNLOAD) {
+    struct nw_qdss_req q = {};
+    if (qmi_decode_message(req, n, nw_qdss_req_ei, &q) < 0 || !q.total_size_valid || !q.seg_id_valid || !q.data_valid || !q.end_valid) {
+      g_bad_qdss++;
+    } else if (q.seg_id == 0) {
+      if (q.total_size != 8192 || q.data_len != QMI_WLANFW_MAX_DATA_SIZE_V01 || q.end != 0) g_bad_qdss++;
+    } else if (q.seg_id == 1) {
+      if (q.total_size != 8192 - QMI_WLANFW_MAX_DATA_SIZE_V01 || q.data_len != 8192 - QMI_WLANFW_MAX_DATA_SIZE_V01 || q.end != 1) g_bad_qdss++;
+    } else {
+      g_bad_qdss++;
+    }
+    g_qdss_segs++;
+    if (q.end_valid && q.end) {
+      g_qdss_done++;
+      g_ready_due = g_ms + (g_peach == P_LATE && g_mode_off ? 5000 : 100);
+      if (g_peach == P_STUCK && g_mode_off && g_resets == 0) g_ready_due = 0;
+    }
+  }
+  if (g_peach && msg == NW_QMI_ANTENNA_SWITCH) {
+    g_switches++;
+    if (n != 7 || g_grants || g_cal_reports) g_bad_antenna++;
+    refuse = g_peach == P_SWITCHFAIL; silent = g_peach == P_SWITCHTIMEOUT;
+  }
+  if (g_peach && msg == NW_QMI_ANTENNA_GRANT) {
+    g_grants++;
+    static const u8 expected[] = {0x10, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (g_switches != 1 || g_cal_reports || n != 18 || memcmp(req + 7, expected, sizeof expected)) g_bad_antenna++;
+    refuse = g_peach == P_GRANTFAIL; silent = g_peach == P_GRANTTIMEOUT;
+  }
+  if (g_peach == P_CALFAIL && msg == NW_QMI_CAL_REPORT) refuse = 1;
+  if (msg == 0x22) {
+    struct qmi_wlanfw_wlan_mode_req_msg_v01 mode = {};
+    if (qmi_decode_message(req, n, qmi_wlanfw_wlan_mode_req_msg_v01_ei, &mode) >= 0)
+      refuse = (g_peach == P_MODEFAIL && mode.mode == 7) || (g_peach == P_OFFFAIL && mode.mode == ATH12K_FIRMWARE_MODE_OFF);
+  }
+  if (g_peach == P_CALUNSUPPORTED && unsupported) refuse = 1;
+  if (refuse || silent) g_duplicate_due = g_ms + (silent ? ATH12K_QMI_WLANFW_TIMEOUT_MS : 0) + 5000;
+  if (silent) return;
+  if (g_peach && msg == QMI_WLANFW_CAP_REQ_V01) {
+    struct qmi_wlanfw_cap_resp_msg_v01 caps = {};
+    caps.fw_caps_valid = g_peach != P_NOCAPS;
+    caps.fw_caps = g_peach == P_NOAUX ? 0 : 4;
+    size_t length = 2048;
+    void *reply = qmi_encode_message(QMI_RESPONSE, msg, &length, txn, qmi_wlanfw_cap_resp_msg_v01_ei, &caps);
+    qrtr_send(1, SVC_PORT, 1, g_host_port, reply, length); lx_free(reply);
+    return;
+  }
   u8 r[16]; r[0] = 2; r[1] = txn; r[2] = txn >> 8; r[3] = msg; r[4] = msg >> 8; r[5] = 7; r[6] = 0; r[7] = 2; r[8] = 4; r[9] = 0; r[10] = r[11] = r[12] = r[13] = 0;
+  if (refuse) r[10] = 1;
+  if (unsupported) { r[10] = 1; r[12] = QMI_ERR_NOT_SUPPORTED_V01; }
+  if (g_peach == P_AUXSTATE && msg == 0x5a) { r[10] = 1; r[12] = QMI_ERR_INCOMPATIBLE_STATE_V01; }
   qrtr_send(1, SVC_PORT, 1, g_host_port, r, 14);
   if (getenv("V")) printf("[sim %llu] qmi request 0x%x answered\n", (unsigned long long)g_ms, msg);
   if (msg == 0x20) {   /* indication register: firmware asks for memory */
@@ -95,16 +159,26 @@ static void qmi_resp(u8 *req, size_t n) {
       g_mem_sessions++; }
     g_mem_requests++;
     static struct { u8 dummy; } e; (void)e; u8 b[7] = { 4, 0, 0, 0x37, 0, 0, 0 }; qrtr_send(1, SVC_PORT, 1, g_host_port, b, 7); }
+  if (msg == 0x34) {
+    struct qmi_wlanfw_host_cap_req_msg_v01 c = {};
+    if (qmi_decode_message(req, n, qmi_wlanfw_host_cap_req_msg_v01_ei, &c) < 0 || !c.nm_modem_valid ||
+        c.nm_modem != (SLEEP_CLOCK_SELECT_INTERNAL_BIT | PLATFORM_CAP_PCIE_GLOBAL_RESET | (g_peach ? 0 : HOST_CSTATE_BIT))) g_bad_host_caps++;
+    if (c.ddr_range_valid) g_bad_host_caps++; /* Bypass has no negotiated IOVA aperture. */
+    if (g_peach && (!c.feature_list_valid || (c.feature_list & BIT(CNSS_QDSS_CFG_MISS_V01)))) g_bad_host_caps++;
+    if (g_sessions >= 0 && g_sessions < 4) g_cal_done[g_sessions & 3] = c.cal_done_valid << 8 | c.cal_done;
+  }
   if (!g_peach) return;
-  if (msg == 0x34) {   /* host capability: what it says about the calibration */
-    static struct qmi_wlanfw_host_cap_req_msg_v01 c; memset(&c, 0, sizeof c);
-    if (g_sessions >= 0 && g_sessions < 4 && qmi_decode_message(req, n, qmi_wlanfw_host_cap_req_msg_v01_ei, &c) >= 0) g_cal_done[g_sessions & 3] = c.cal_done_valid << 8 | c.cal_done; }
-  if (msg == 0x5a) g_ready_due = g_ms + (g_peach == P_LATE && g_mode_off ? 5000 : 100);   /* the last file of this session: FW_READY */
-  if (g_peach == P_STUCK && msg == 0x5a && g_mode_off && g_resets == 0) g_ready_due = 0;
+  if (msg == NW_QMI_CAL_REPORT) {
+    struct nw_cal_report_req cal = {};
+    g_cal_reports++;
+    if (g_grants != (g_peach != P_SWITCHUNSUPPORTED) || qmi_decode_message(req, n, nw_cal_report_req_ei, &cal) < 0 ||
+        !cal.cal_file_download_size_valid || cal.cal_file_download_size != 0) g_bad_cal_report++;
+  }
   if (msg == 0x22) {   /* wlan mode */
     struct qmi_wlanfw_wlan_mode_req_msg_v01 m; memset(&m, 0, sizeof m);
     if (qmi_decode_message(req, n, qmi_wlanfw_wlan_mode_req_msg_v01_ei, &m) < 0) return;
-    if (m.mode == 7) { g_calibrations++; g_cal_due = g_ms + 3000; }
+    if (m.mode == 7) { g_calibrations++; if (g_peach != P_MODEFAIL && g_peach != P_CALTIMEOUT) g_cal_due = g_ms + 3000;
+      if (g_peach == P_CALTIMEOUT) g_duplicate_due = g_ms + NW_COLD_BOOT_MS + 5000; }
     else if (m.mode == ATH12K_FIRMWARE_MODE_OFF) { g_mode_off++; if (g_peach == P_SELF) g_self_due = g_ms + 500; if (g_peach == P_LATE || g_peach == P_STUCK) g_self_due = g_ms + 1500; }
     else g_mission++; } }
 
@@ -117,6 +191,9 @@ static void dev_poll(void) {
   if (g_global_reset) { g_global_reset = 0; dev_reset(); }
   if (*R(0x38) & 2) *R(0x38) &= ~2u;       /* a reset request completes at once */
   if (g_peach && g_stage >= 4) {           /* the firmware's own time line */
+    if (g_duplicate_due && g_ms >= g_duplicate_due) { g_duplicate_due = 0; g_ready_due = g_ms;
+      /* A late completion must not revive a failed startup. */
+      if (g_peach == P_CALTIMEOUT) g_cal_due = g_ms; }
     if (g_cal_due && g_ms >= g_cal_due) { g_cal_due = 0; u8 b[7] = { 4, 0, 0, 0x3e, 0, 0, 0 }; qrtr_send(1, SVC_PORT, 1, g_host_port, b, 7); }
     if (g_ready_due && g_ms >= g_ready_due) { g_ready_due = 0; g_fw_ready++; u8 b[7] = { 4, 0, 0, 0x38, 0, 0, 0 }; qrtr_send(1, SVC_PORT, 1, g_host_port, b, 7); }
     if (g_self_due && g_ms >= g_self_due) { g_self_due = 0; ctrl(5, 0x45, 0x101, NODE, SVC_PORT); ctrl(4, 0x45, 0x101, NODE, SVC_PORT); } }
@@ -163,6 +240,7 @@ static void p_log(int l, const char *s) {
   sp_note();
   if (getenv("V") || l <= 4) printf("[%d %llu] %s\n", l, (unsigned long long)g_ms, s);
   if (strstr(s, "no FW_READY after the mode OFF")) g_restart_logged++;
+  if (strstr(s, "FW_READY ignored after startup failure")) g_ignored_ready++;
   if (strstr(s, "FW_READY again")) g_cancel_logged++;
   if (strstr(s, "service is back by itself")) g_back_logged++; }
 static void p_halt(void) { abort(); }
@@ -174,8 +252,8 @@ static u8 *g_blob; static size_t g_blob_n = 6 * 1024 * 1024;
 static int p_fw(const char *n, const uint8_t **d, size_t *s) {
   if (strstr(n, "amss.bin") || strstr(n, "m3.bin")) { if (!g_blob) { g_blob = malloc(g_blob_n); for (size_t i = 0; i < g_blob_n; i++) g_blob[i] = (u8)(i * 7 + 3); }
     *d = g_blob; *s = strstr(n, "amss") ? g_blob_n : 200000; return 0; }
-  if (g_peach && (strstr(n, "regdb.bin") || strstr(n, "board.bin") || strstr(n, "aux_ucode.bin") || strstr(n, "tmel_peach_20.elf"))) {
-    static u8 small[8192]; memset(small, 0x5a, sizeof small); memcpy(small, "\177ELF", strstr(n, "regdb") ? 0 : 4); *d = small; *s = sizeof small; return 0; }
+  if (g_peach && (strstr(n, "regdb.bin") || strstr(n, "board.bin") || strstr(n, "aux_ucode.bin") || strstr(n, "tmel_peach_20.elf") || strstr(n, "qdss_trace_config_v2.cfg"))) {
+    static u8 small[8192]; memset(small, 0x5a, sizeof small); memcpy(small, "\177ELF", strstr(n, "regdb") || strstr(n, "qdss") ? 0 : 4); *d = small; *s = sizeof small; return 0; }
   return -1; }
 /* The board's options: the default of each, but for the case that turns the calibration off. */
 int nw_board_option(const char *name, int fallback) { return g_peach == P_NOCAL && !strcmp(name, "cbc") ? 0 : fallback; }
@@ -196,7 +274,8 @@ static void trace(volatile void *a, u32 v) {
 #define EXPECT(c) do { if (!(c)) { printf("FAIL %s: %s\n", getenv("PEACH"), #c); bad++; } } while (0)
 /* What each case must have left behind. */
 static int peach_verdict(void) {
-  int bad = 0, restarts = g_peach == P_HOST || g_peach == P_STUCK || g_peach == P_DEAD;
+  int bad = 0, restarts = g_peach == P_HOST || g_peach == P_STUCK || g_peach == P_DEAD || g_peach == P_NOAUX || g_peach == P_NOCAPS || g_peach == P_AUXSTATE || g_peach == P_SWITCHUNSUPPORTED || g_peach == P_GRANTUNSUPPORTED;
+  const int aux_failed = g_peach == P_AUXFAIL || g_peach == P_AUXTIMEOUT;
   printf("peach %s: sessions %d, boot images %d, resets of a running chip %d, FW_READY %d, calibrations %d, mode OFF %d, mission mode %d, host restarts logged %d\n",
          getenv("PEACH"), g_sessions, g_images, g_resets, g_fw_ready, g_calibrations, g_mode_off, g_mission, g_restart_logged);
   printf("stack from main: %lu bytes at most\n", g_sp_peak);
@@ -204,6 +283,21 @@ static int peach_verdict(void) {
   EXPECT(g_refused == 0);
   EXPECT(g_images == 1 + restarts);
   EXPECT(g_resets >= restarts);
+  EXPECT(g_bad_cal_report == 0);
+  EXPECT(g_bad_host_caps == 0);
+  EXPECT(g_bad_qdss == 0);
+  EXPECT(g_qdss_done == (aux_failed ? 0 : g_sessions));
+  EXPECT(g_qdss_segs == (aux_failed ? 0 : 2 * g_sessions));
+  EXPECT(g_bad_antenna == 0);
+  EXPECT(g_switches == (g_peach != P_NOCAL && !aux_failed));
+  EXPECT(g_grants == (g_peach != P_NOCAL && !aux_failed && g_peach != P_SWITCHFAIL && g_peach != P_SWITCHTIMEOUT && g_peach != P_SWITCHUNSUPPORTED));
+  EXPECT(g_cal_reports == (g_peach != P_NOCAL && !aux_failed && g_peach != P_SWITCHFAIL && g_peach != P_SWITCHTIMEOUT && g_peach != P_GRANTFAIL && g_peach != P_GRANTTIMEOUT));
+  EXPECT(g_aux_requests == ((g_peach == P_NOAUX || g_peach == P_NOCAPS) ? 0 : g_sessions));
+  if (g_peach >= P_CALFAIL) {
+    EXPECT(g_calibrations == (g_peach == P_MODEFAIL || g_peach == P_CALTIMEOUT || g_peach == P_OFFFAIL));
+    EXPECT(g_mode_off == (g_peach == P_OFFFAIL)); EXPECT(g_mission == 0);
+    EXPECT(g_fw_ready == 2); EXPECT(g_ignored_ready == (aux_failed ? 2 : 1)); return bad;
+  }
   if (g_peach == P_NOCAL) { EXPECT(g_sessions == 1); EXPECT(g_calibrations == 0); EXPECT(g_mode_off == 0); EXPECT(g_mission >= 1); EXPECT(g_fw_ready == 1); return bad; }
   EXPECT(g_calibrations == 1); EXPECT(g_mode_off == 1);
   if (g_peach == P_DEAD) { EXPECT(g_sessions == 1); EXPECT(g_mission == 0); EXPECT(g_fw_ready == 1); return bad; }
@@ -218,21 +312,30 @@ static int peach_verdict(void) {
   EXPECT(g_back_logged == (g_peach == P_SELF || g_peach == P_LATE || g_peach == P_STUCK));
   return bad; }
 
+static int control_send(void *context, uint64_t session, const void *bytes, size_t length) {
+  (void)context; (void)session; (void)bytes; (void)length;
+  return NW_CONTROL_SEND_CLOSED;
+}
+static void control_wake(void *context) { (void)context; }
 int main(void) {
   char top; g_sp_top = &top;
   extern void (*lx_mmio_trace)(volatile void *, u32); lx_mmio_trace = trace;
   setvbuf(stdout, 0, _IONBF, 0);
-  { const char *c = getenv("PEACH"); static const char *const names[] = { "", "host", "self", "late", "stuck", "dead", "nocal" };
-    if (c) { for (int i = 1; i < 7; i++) if (!strcmp(c, names[i])) g_peach = i; if (!g_peach) { printf("PEACH=%s: no such case\n", c); return 2; } } }
+  { const char *c = getenv("PEACH"); static const char *const names[] = { "", "host", "self", "late", "stuck", "dead", "nocal", "noaux", "nocaps", "auxstate", "switchunsupported", "grantunsupported", "calfail", "modefail",
+      "switchfail", "grantfail", "switchtimeout", "granttimeout", "caltimeout", "offfail", "auxfail", "auxtimeout", "calunsupported" };
+    if (c) { for (unsigned i = 1; i < sizeof(names)/sizeof(names[0]); i++) if (!strcmp(c, names[i])) g_peach = i; if (!g_peach) { printf("PEACH=%s: no such case\n", c); return 2; } } }
   g_bar = calloc(1, 0x200000); *(unsigned *)(g_bar + 0x80000) = 0x200;
   *R(0) = 0x200000; *R(8) = 0x01000000; *R(0x18) = CHDBOFF_V; *R(0x20) = ERDBOFF_V; *R(0x28) = BHIOFF_V; *R(0x2c) = BHIEOFF_V; *R(BHIOFF_V + 0x28) = 0;
   board = (struct nw_board){ .bar = g_bar, .bar_len = 0x200000, .device_id = g_peach ? 0x110e : 0x1107, .msi_cap = 0x50, .irq_base = 100, .cfg_read = cfg_read, .cfg_write = cfg_write, .msi_target = msi_target };
   /* the boot ROM clears the reset bit once the host asks for a reset; MHICTRL.RESET is bit 1 */
+  const struct nw_control_transport transport = { .send = control_send, .wake = control_wake };
+  if (nw_wifi_control_transport_set(&transport) != NW_CONTROL_OK) abort();
   int r = nw_wifi_start(&plat, &board);
   printf("start: %d stage=%u dev-stage=%d\n", r, nw_wifi_stats.stage, g_stage);
   for (int i = 0; i < 40000 && g_ms < 200000; i++) { nw_wifi_step(); lx_idle(1); }
   printf("after run: stage=%u scans=%u err=%d dev-stage=%d time=%llu ms\n", nw_wifi_stats.stage, nw_wifi_stats.scans, nw_wifi_stats.last_err, g_stage, (unsigned long long)g_ms);
   if (g_peach) { int bad = peach_verdict(); if (!bad) printf("PASS peach %s\n", getenv("PEACH")); fflush(stdout); return bad != 0; }
+  if (g_bad_host_caps) { printf("FAIL wcn7850 host capabilities\n"); return 1; }
   { extern unsigned long lx_stack_peak, lx_depth_peak; printf("stack peak %lu bytes at pump depth %lu\n", lx_stack_peak, lx_depth_peak); }
   for (int k = 0; k < g_nmem; k++) if (g_mem[k].p && g_mem[k].n >= 65536) printf("SIM: live %zu KiB\n", g_mem[k].n / 1024);
   printf("SIM: dma allocated, frees not counted: %zu KiB\n", g_peak / 1024);

@@ -60,8 +60,8 @@ enum Adreno830Knob : uint32_t {
      *    leaves the polled fences of the first round (irq_off bit 0), never a failure. No effect in the design profile
      *    (332 is its hard dependency there). */
     Adreno830KnobMaxLevel,Adreno830KnobIrq,
-    /* pagani-gpu-ttarget=<C> (50..100, default 95): the target temperature of the design profile's thermal loop (A830Dcvs,
-     * ARCHITECTURE 4.16); the annibale profile keeps its 70/60 C rule. */
+    /* pagani-gpu-ttarget=<C> (50..100, default 95): closed-loop target (A830Dcvs, ARCHITECTURE 4.16).
+     * An explicit value selects this loop in annibale too; absent, annibale keeps its 70/60 C rule. */
     Adreno830KnobTtarget,
     /* pagani-screenoff=<bits> (default 0), shared with the board's other drivers (bit 0 the CPU governor, bit 2 the panel):
      * bit 1 lets the GPU slumber while the display is off (A830PowerConfig::screenSlumber, CX kept), bit 3 with the full

@@ -16,11 +16,13 @@ AUX microcode download. So:
     m3       1 (default, cnss2): m3.bin (the board serves peach/phy_ucode20.elf); 0 (pagani-linux): a null M3 and no m3_support
     tme      1 (default): after the target capability, the TME-Lite patch (QMI 0x5b, file type 0, tmel_peach_20.elf); a failure is
              only logged (cnss2 and pagani-linux go on too)
-    aux      1 (default): the AUX microcode as QCC2072 does; a failure is only logged for peach
-    qdss     0 (default, the QCC2072 entry): the host capability says QDSS_CFG_MISS; 1 (cnss2): the bit is cleared and the QDSS trace
-             configuration (QMI 0x44, 6144-byte segments) is sent after the AUX microcode. GUESS: which one peach needs (pagani-linux
-             says the firmware waits for the configuration when the bit is clear).
-    cbc      1 (default, cnss2 qcom,wlan-cbc-enabled on this phone): at the first FW_READY, the CALDB size report (QMI 0x26), the
+    aux      1 (default): AUX microcode only when the target capability advertises it (WLFW fw_caps bit 2)
+    qdss     1 (default, cnss2): the bit is cleared and the QDSS trace configuration (QMI 0x44, 6144-byte segments) is sent after the
+             AUX microcode (without it, Peach jumps straight to FW_READY before replying to M3_INFO and refuses AUX_UC with
+             incompatible-state 90, asserting in MODE 7); 0: keep QDSS_CFG_MISS set and skip QDSS.
+    cbc      1 (default, cnss2 qcom,wlan-cbc-enabled on this phone): at the first FW_READY, antenna switch/grant (0x47/0x48),
+             then a CALDB report (QMI 0x26) with zero
+             downloaded bytes until a calibration file is actually restored, the
              wlan mode CALIBRATION (7), the wait for COLD_BOOT_CAL_DONE (0x3e, 60 s), then the mode OFF. The next session (cal_done set in
              the host capability) ends in a second FW_READY, which starts mission mode. On this phone that session is the host's to start:
              Android powers the chip off after the mode OFF and loads the firmware again (dmesg of 2026-10-31: PERST# low 120 ms after the
@@ -28,13 +30,17 @@ AUX microcode download. So:
              need it; pagani-linux instead waits for the firmware to restart by itself. So a firmware that shows nothing within 2 s of the
              mode OFF (10 s from the moment its service is back, if it is) is restarted by the host, once: nw_peach_step, which
              nw_wifi_step calls between dispatcher rounds because a power down and a boot wait, and a QMI work item must not hold those
-             waits. cal_done and the memory the firmware was given stay. A failure before the mode OFF falls through to mission mode.
+             waits. cal_done and the memory the firmware was given stay. A failed startup stays failed across duplicate FW_READY
+             and late CAL_DONE indications. AUX's observed incompatible-state (90) reply is tolerated; other failures stop startup.
     features nonzero: the host capability's feature list as given (cnss2 bit numbers), e.g. pagani-linux's 0x46 (DRV, WLAN_EN,
              AUX_UC); 0 (default): the entry's list (minus QDSS_CFG_MISS with qdss=1)
     boardkib nonzero: the most board data bytes sent (KiB); 0 (default): the entry's 256 KiB. GUESS: peach's bdwlan.elf fits.
   The message layouts are the WLFW v01 TLVs (facts): TME-Lite 0x01 file type (enum), 0x02 address (u64), 0x03 size (u32); QDSS
   download 0x10 total size, 0x11 segment, 0x12 data (u16 length + up to 6144 bytes), 0x13 end; CAL report 0x01 meta data (u8 count of
-  enums, up to 5), 0x10 XO calibration, 0x11 removal supported, 0x12 calibration file size (u64); CAL_DONE carries nothing.
+  enums, up to 5), 0x10 XO calibration, 0x11 removal supported, 0x12 calibration file size (u64); CAL_DONE and antenna switch carry
+  nothing; antenna grant is optional 0x10 u64 (zero without a modem coexistence service). Peach does not advertise HOST_CSTATE,
+  which identifies a non-Qualcomm host. The internal clock and implemented PCIe global reset capabilities stay enabled.
+  Host DDR TLV 0x1f stays absent in bypass mode: IO9 firmware rejects the physical pool as an IOVA aperture.
 
   peach.py ATH12K_SOURCE_DIR GENERATED_DIR
 """
@@ -83,6 +89,7 @@ static u32 nw_board_size(struct ath12k_base *ab);
 static void nw_peach_tme(struct ath12k_base *ab);
 static void nw_peach_qdss(struct ath12k_base *ab);
 static bool nw_peach_aux(struct ath12k_base *ab);
+static u64 nw_fw_caps;
 '''
 
 CODE = r'''
@@ -95,6 +102,8 @@ CODE = r'''
 #define NW_QMI_CAL_REPORT 0x0026
 #define NW_QMI_CAL_REPORT_LEN 43
 #define NW_QMI_CAL_DONE_IND 0x003e
+#define NW_QMI_ANTENNA_SWITCH 0x0047
+#define NW_QMI_ANTENNA_GRANT 0x0048
 #define NW_WLAN_MODE_CALIBRATION 7
 #define NW_CAL_MAX 5
 #define NW_COLD_BOOT_MS 60000
@@ -117,7 +126,7 @@ static u64 nw_features(struct ath12k_base *ab, u64 features)
 
 	if (given)
 		return (u64)(u32)given;
-	if (nw_option(ab, "qdss", 0))
+	if (nw_option(ab, "qdss", 1))
 		features &= ~BIT(CNSS_QDSS_CFG_MISS_V01);
 	return features;
 }
@@ -127,7 +136,10 @@ static u32 nw_board_size(struct ath12k_base *ab)
 
 	return kib > 0 ? (u32)kib * 1024 : ab->hw_params->fw.board_size;
 }
-static bool nw_peach_aux(struct ath12k_base *ab) { return nw_option(ab, "aux", 1) != 0; }
+static bool nw_peach_aux(struct ath12k_base *ab)
+{
+	return !nw_peach(ab) || ((nw_fw_caps & 0x04ull) && nw_board_option("aux", 1));
+}
 
 struct nw_qmi_resp {
 	struct qmi_response_type_v01 resp;
@@ -173,7 +185,7 @@ static int nw_qmi_send(struct ath12k_base *ab, int msg_id, size_t len, const str
 	}
 	if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
 		ath12k_warn(ab, "peach: qmi %s refused: result %d error %d\n", what, resp.resp.result, resp.resp.error);
-		return -EINVAL;
+		return resp.resp.error == QMI_ERR_NOT_SUPPORTED_V01 ? -EOPNOTSUPP : -EINVAL;
 	}
 	ath12k_info(ab, "peach: qmi %s done\n", what);
 	return 0;
@@ -264,7 +276,7 @@ static void nw_peach_qdss(struct ath12k_base *ab)
 	size_t left;
 	int ret = 0;
 
-	if (!nw_peach(ab) || !nw_board_option("qdss", 0))
+	if (!nw_peach(ab) || !nw_board_option("qdss", 1))
 		return;
 	fw = ath12k_core_firmware_request(ab, "qdss_trace_config_v2.cfg");
 	if (IS_ERR(fw)) {
@@ -332,6 +344,17 @@ struct nw_cal_done_ind {
 static const struct qmi_elem_info nw_cal_done_ind_ei[] = {
 	{ .data_type = QMI_EOTI, .array_type = NO_ARRAY, .tlv_type = QMI_COMMON_TLV_TYPE },
 };
+struct nw_antenna_grant_req {
+	u8 valid;
+	u64 grant;
+};
+static const struct qmi_elem_info nw_antenna_grant_req_ei[] = {
+	{ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(u8), .array_type = NO_ARRAY, .tlv_type = 0x10,
+	  .offset = offsetof(struct nw_antenna_grant_req, valid) },
+	{ .data_type = QMI_UNSIGNED_8_BYTE, .elem_len = 1, .elem_size = sizeof(u64), .array_type = NO_ARRAY, .tlv_type = 0x10,
+	  .offset = offsetof(struct nw_antenna_grant_req, grant) },
+	{ .data_type = QMI_EOTI, .array_type = NO_ARRAY, .tlv_type = QMI_COMMON_TLV_TYPE },
+};
 static void nw_cal_done_cb(struct qmi_handle *qmi_hdl, struct sockaddr_qrtr *sq, struct qmi_txn *txn, const void *decoded)
 {
 	struct ath12k_qmi *qmi = container_of(qmi_hdl, struct ath12k_qmi, handle);
@@ -387,32 +410,43 @@ int nw_peach_step(void)
 	return 1;
 }
 
-/* 0 when the firmware calibrated and got the mode OFF (a second session ends in FW_READY, by itself or by nw_peach_step); otherwise
- * mission mode is tried at once (logged). */
+/* Mission mode requires a completed calibration or the board's explicit cbc=0 diagnostic option. */
 static int nw_peach_cold_boot(struct ath12k_base *ab)
 {
 	struct nw_cal_report_req req = {};
+	struct nw_antenna_grant_req grant = { .valid = 1 };
+	struct nw_cal_done_ind empty = {};
 	wait_queue_head_t unused;
 	long left;
-	int ret, i;
+	int ret;
 
 	nw_cbc_tried = true;
 	init_waitqueue_head(&unused);
-	for (i = 0; i < ab->qmi.mem_seg_count; i++)
-		if (ab->qmi.target_mem[i].type == CALDB_MEM_REGION_TYPE) {
-			req.cal_file_download_size = ab->qmi.target_mem[i].size;
-			break;
-		}
+	ret = nw_qmi_send(ab, NW_QMI_ANTENNA_SWITCH, 0, nw_cal_done_ind_ei, &empty, "antenna switch");
+	if (ret == -EOPNOTSUPP) {
+		/* CNSS2 continues calibration without antenna sharing when this request is unsupported. */
+		ath12k_info(ab, "peach: antenna sharing unsupported; continuing calibration without grant\n");
+	} else {
+		if (ret < 0)
+			return ret;
+		/* With no modem coexistence service, cnss2 sends the initial zero grant. */
+		ret = nw_qmi_send(ab, NW_QMI_ANTENNA_GRANT, 11, nw_antenna_grant_req_ei, &grant, "antenna grant");
+		if (ret < 0 && ret != -EOPNOTSUPP)
+			return ret;
+	}
+	/* No calibration file was restored: allocated capacity is not downloaded data. */
 	req.cal_file_download_size_valid = 1;
-	nw_qmi_send(ab, NW_QMI_CAL_REPORT, NW_QMI_CAL_REPORT_LEN, nw_cal_report_req_ei, &req, "calibration report");
+	ret = nw_qmi_send(ab, NW_QMI_CAL_REPORT, NW_QMI_CAL_REPORT_LEN, nw_cal_report_req_ei, &req, "calibration report");
+	if (ret < 0)
+		return ret;
 	ret = ath12k_qmi_wlanfw_mode_send(ab, NW_WLAN_MODE_CALIBRATION);
 	if (ret < 0) {
-		ath12k_warn(ab, "peach: calibration mode refused: %d, trying mission mode\n", ret);
+		ath12k_warn(ab, "peach: calibration mode refused: %d\n", ret);
 		return ret;
 	}
 	left = wait_event_timeout(unused, ab->qmi.cal_done == 1, msecs_to_jiffies(NW_COLD_BOOT_MS));
 	if (left <= 0) {
-		ath12k_warn(ab, "peach: no calibration done within %d ms, trying mission mode\n", NW_COLD_BOOT_MS);
+		ath12k_warn(ab, "peach: no calibration done within %d ms\n", NW_COLD_BOOT_MS);
 		return -ETIMEDOUT;
 	}
 	ret = ath12k_qmi_wlanfw_mode_send(ab, ATH12K_FIRMWARE_MODE_OFF);
@@ -428,7 +462,15 @@ static int nw_peach_cold_boot(struct ath12k_base *ab)
 '''
 
 QMI = [
+    # HOST_CSTATE identifies a non-Qualcomm host; Peach is attached to SM8750.
+    ('\t\treq.nm_modem |= HOST_CSTATE_BIT;\n',
+     '\t\tif (!nw_peach(ab))\n\t\t\treq.nm_modem |= HOST_CSTATE_BIT;\n'),
     ('#include "qmi.h"\n', '#include "qmi.h"\n' + PROTOTYPES),
+    ('\tif (resp.chip_info_valid) {\n',
+     '\tif (nw_peach(ab)) {\n'
+     '\t\tnw_fw_caps = resp.fw_caps_valid ? resp.fw_caps : 0;\n'
+     '\t\tath12k_info(ab, "peach: firmware capabilities 0x%llx aux %u\\n", nw_fw_caps, nw_peach_aux(ab));\n'
+     '\t}\n\n\tif (resp.chip_info_valid) {\n'),
     # host capability: the M3 switch and the feature list
     ('\tif (ab->hw_params->fw.m3_loader == ath12k_m3_fw_loader_driver) {\n\t\treq.m3_support_valid = 1;\n',
      '\tif (nw_m3_driver(ab)) {\n\t\treq.m3_support_valid = 1;\n'),
@@ -437,25 +479,58 @@ QMI = [
     # M3 information: a null region in the null-M3 mode
     ('\tif (ab->hw_params->fw.m3_loader == ath12k_m3_fw_loader_driver) {\n\t\tret = ath12k_qmi_m3_load(ab);\n',
      '\tif (nw_m3_driver(ab)) {\n\t\tret = ath12k_qmi_m3_load(ab);\n'),
+    # Log the exact host address that the PHY loader will read, after making its bytes visible.
+    ('\t\treq.addr = m3_mem->paddr;\n\t\treq.size = m3_mem->size;\n',
+     '\t\treq.addr = m3_mem->paddr;\n\t\treq.size = m3_mem->size;\n'
+     '\t\tif (nw_peach(ab)) {\n'
+     '\t\t\tdma_sync_single_for_device(ab->dev, req.addr, req.size, DMA_TO_DEVICE);\n'
+     '\t\t\tath12k_info(ab, "peach: M3 DMA address 0x%llx bytes %u\\n", req.addr, req.size);\n'
+     '\t\t}\n'),
+    # Mirror M3 cache sync and address logging for AUX_UC so firmware DMA reads the uploaded image.
+    ('\treq.addr = aux_uc_mem->paddr;\n\treq.size = aux_uc_mem->size;\n',
+     '\treq.addr = aux_uc_mem->paddr;\n\treq.size = aux_uc_mem->size;\n'
+     '\tif (nw_peach(ab)) {\n'
+     '\t\tdma_sync_single_for_device(ab->dev, req.addr, req.size, DMA_TO_DEVICE);\n'
+     '\t\tath12k_info(ab, "peach: AUX_UC DMA address 0x%llx bytes %u\\n", req.addr, req.size);\n'
+     '\t}\n'),
     # the board data limit
     ('\tfw_size = min_t(u32, ab->hw_params->fw.board_size, bd.len);\n', '\tfw_size = min_t(u32, nw_board_size(ab), bd.len);\n'),
-    # the load sequence: TME-Lite after the target capability, AUX optional (and non-fatal) for peach, QDSS after it
+    # Only the already observed incompatible-state response is tolerated for Peach AUX.
+    ('\t\tath12k_warn(ab, "qmi AUX_UC info request failed, result: %d, err: %d\\n",\n'
+     '\t\t\t    resp.resp.result, resp.resp.error);\n\t\tret = -EINVAL;\n',
+     '\t\tath12k_warn(ab, "qmi AUX_UC info request failed, result: %d, err: %d\\n",\n'
+     '\t\t\t    resp.resp.result, resp.resp.error);\n'
+     '\t\t/* shortcut: Peach accepts AUX state 90, revisit after its firmware startup is qualified. */\n'
+     '\t\tret = nw_peach(ab) && resp.resp.error == QMI_ERR_INCOMPATIBLE_STATE_V01 ? 0 : -EINVAL;\n'),
+    # the load sequence: TME-Lite after target capabilities, supported AUX, then QDSS
     ('\t\tath12k_warn(ab, "qmi failed to req target capabilities:%d\\n", ret);\n\t\treturn ret;\n\t}\n',
      '\t\tath12k_warn(ab, "qmi failed to req target capabilities:%d\\n", ret);\n\t\treturn ret;\n\t}\n\n\tnw_peach_tme(ab);\n'),
     ('\tif (hw_params->fw.download_aux_ucode) {\n\t\tret = ath12k_qmi_wlanfw_aux_uc_info_send(ab);\n'
      '\t\tif (ret < 0) {\n\t\t\tath12k_warn(ab, "qmi failed to send aux_uc info req: %d\\n", ret);\n\t\t\treturn ret;\n\t\t}\n\t}\n',
      '\tif (hw_params->fw.download_aux_ucode && nw_peach_aux(ab)) {\n\t\tret = ath12k_qmi_wlanfw_aux_uc_info_send(ab);\n'
      '\t\tif (ret < 0) {\n\t\t\tath12k_warn(ab, "qmi failed to send aux_uc info req: %d\\n", ret);\n'
-     '\t\t\tif (!nw_peach(ab))\n\t\t\t\treturn ret;\n\t\t\tret = 0;\n\t\t}\n\t}\n\n\tnw_peach_qdss(ab);\n'),
+     '\t\t\treturn ret;\n\t\t}\n\t}\n\n\tnw_peach_qdss(ab);\n'),
     # the code, before the indication table; the calibration indication in it
     ('static const struct qmi_msg_handler ath12k_qmi_msg_handlers[] = {\n',
      CODE + '\nstatic const struct qmi_msg_handler ath12k_qmi_msg_handlers[] = {\n'),
     ('\t\t.fn = ath12k_qmi_msg_fw_ready_cb,\n\t},\n',
      '\t\t.fn = ath12k_qmi_msg_fw_ready_cb,\n\t},\n\t{\n\t\t.type = QMI_INDICATION,\n\t\t.msg_id = NW_QMI_CAL_DONE_IND,\n'
      '\t\t.ei = nw_cal_done_ind_ei,\n\t\t.decoded_size = sizeof(struct nw_cal_done_ind),\n\t\t.fn = nw_cal_done_cb,\n\t},\n'),
+    ('\t\tcase ATH12K_QMI_EVENT_FW_READY:\n',
+     '\t\tcase ATH12K_QMI_EVENT_FW_READY:\n'
+     '\t\t\tif (nw_peach(ab) && test_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags) &&\n'
+     '\t\t\t    !test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags)) {\n'
+     '\t\t\t\tath12k_warn(ab, "peach: FW_READY ignored after startup failure\\n");\n'
+     '\t\t\t\tbreak;\n\t\t\t}\n'),
     # the first FW_READY of peach runs the calibration pass, the next one ends the wait for the restart
     ('\t\t\tclear_bit(ATH12K_FLAG_CRASH_FLUSH,\n\t\t\t\t  &ab->dev_flags);\n\t\t\tret = ath12k_core_qmi_firmware_ready(ab);\n',
-     '\t\t\tif (nw_peach_cbc_pending(ab) && !nw_peach_cold_boot(ab))\n\t\t\t\tbreak;\n\n\t\t\tnw_restart_cancel();\n'
+     '\t\t\tif (nw_peach_cbc_pending(ab)) {\n'
+     '\t\t\t\tret = nw_peach_cold_boot(ab);\n'
+     '\t\t\t\tif (ret) {\n'
+     '\t\t\t\t\tset_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);\n'
+     '\t\t\t\t\tath12k_warn(ab, "peach: calibration startup stopped: %d\\n", ret);\n'
+     '\t\t\t\t}\n'
+     '\t\t\t\tbreak;\n\t\t\t}\n\n\t\t\tnw_restart_cancel();\n'
      '\t\t\tclear_bit(ATH12K_FLAG_CRASH_FLUSH,\n\t\t\t\t  &ab->dev_flags);\n\t\t\tret = ath12k_core_qmi_firmware_ready(ab);\n'),
     # the firmware's service back while the restart is armed: it restarted by itself
     ('\t\t\tret = ath12k_qmi_event_server_arrive(qmi);\n', '\t\t\tnw_restart_service_back();\n\t\t\tret = ath12k_qmi_event_server_arrive(qmi);\n'),

@@ -6,7 +6,7 @@ static bool validProgrammer(const NativeAdrenoSmmuProgrammer *p)
 {
     return p && p->io && p->claim && p->program && p->route && p->verify && p->fault && p->disable;
 }
-IOReturn NativeAdrenoSmmuContext::prepare(NativeAdrenoMemory *tables,unsigned upper,uint64_t iova,
+IOReturn NativeAdrenoSmmuContext::prepare(NativeAdrenoTablePages *tables,unsigned upper,uint64_t iova,
     size_t bytes,size_t leaf_budget,unsigned bank,unsigned asid,unsigned poll_budget,unsigned output_bits,unsigned input_bits)
 {
     if(prepared_ || poisoned_)return kIOReturnBusy;
@@ -16,12 +16,12 @@ IOReturn NativeAdrenoSmmuContext::prepare(NativeAdrenoMemory *tables,unsigned up
         return kIOReturnBadArgument;
     const IOReturn prepared=NativeAdrenoPrepareSmmuMemory(tables,input_bits,output_bits,iova,bytes,upper,leaf_budget,
         &arena_,&state_,&visibility_);
-    if(prepared!=kIOReturnSuccess)return prepared==kIOReturnNoResources?prepared:kIOReturnBadArgument;
+    if(prepared!=kIOReturnSuccess)return prepared;
     /* The adreno SMMU node is dma-coherent, so table walks are inner write-back (TCR IRGN/ORGN WBWA, SH IS). Terminate on a fault
      * (no stall) with HUPCF: a faulting transaction reads zeros or is dropped and the GPU does not hang (ARCHITECTURE 4.12.3). */
     config_=(ArmSmmu4KContextConfig){.lower=upper?nullptr:&arena_.config,.upper=upper?&arena_.config:nullptr,
         .lower_tables=upper?nullptr:&state_.tables,.upper_tables=upper?&state_.tables:nullptr,.id0=0,.id2=0,
-        .asid=asid,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1};
+        .asid=asid,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1,.ttbr0_switched=0};
     tables_=tables;bank_=bank;poll_budget_=poll_budget;prepared_=true;
     return kIOReturnSuccess;
 }

@@ -34,6 +34,7 @@
 #include "A830Recovery.h"
 
 extern "C" void proc_selfname(char *, int);
+extern "C" int proc_selfpid(void);
 extern "C" int snprintf(char *,size_t,const char *,...) __attribute__((format(printf,3,4)));
 /* The plugin's telemetry table (rows of text the Metal bridge keeps), sent as markers: 0xC000|row starts a row, 0x8000|(a<<7)|b appends two characters. */
 extern "C" {char native_adreno_metal_rows[48][96];volatile uint32_t native_adreno_metal_rows_seq;}

@@ -9,6 +9,7 @@ enum { PAGANI_KEYS, PAGANI_TOUCH, PAGANI_PANEL, PAGANI_SPI, PAGANI_SPI_FIFO, PAG
 // Display path hand-off (Stage7Probe): stop the diagnostic drawing before the first system frame (0: not now), give the screen back
 // after a failed first frame, and record a display stage with a value.
 int boot_progress_display_handoff(void);
+void boot_progress_display_power(unsigned on);
 void boot_progress_display_failed(void);
 void boot_progress_display_status(const char *detail, uint64_t value);
 void boot_progress_peripheral_enable(int enabled);
@@ -40,6 +41,10 @@ void boot_progress_dpu_rows(const char (*rows)[PAGANI_GPU_ROW_BYTES], unsigned c
 // PAGANI_CPU_ROW_LOW right below the display probe rows while those are shown (pagani-dpu-probe). NULL or "" removes the row. Thread context.
 enum { PAGANI_CPU_ROW = PAGANI_DPU_TOP_ROW, PAGANI_CPU_ROW_LOW = PAGANI_DPU_TOP_ROW + PAGANI_DPU_ROWS, PAGANI_CPU_ROW_WIDTH = 65 };
 void boot_progress_cpu_row(const char *text);
+// Connectivity and saved-log status, below the CPU row; stored on change and painted by the observer. Thread context.
+enum { PAGANI_IO_WIFI, PAGANI_IO_USB, PAGANI_IO_LOG, PAGANI_IO_ROWS,
+       PAGANI_IO_ROW = PAGANI_CPU_ROW + 1, PAGANI_IO_ROW_LOW = PAGANI_CPU_ROW_LOW + 1 };
+void boot_progress_io_row(unsigned device, const char *text);
 // The framebuffer rows [y0, y1) the status rows (the SLOW row 8 and the FPS row 9, GPU rows 10-13, display probe rows 14-18, the CPU row 14
 // (19 with the display probe rows) and the blank rows between them) occupy; 0 when nothing is shown. The presentation paths leave this band
 // alone so the rows stay visible without being redrawn each frame (four loads, no lock).

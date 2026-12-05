@@ -29,7 +29,7 @@ int pw_spmi_read8(const PwSpmiIo *io, int apid, uint8_t reg, uint8_t *value)
     io->obs_write(io->ctx, ch + kCmd, (uint32_t)kOpRead << 27 | (uint32_t)reg << 4);
     for (unsigned n = 0; n < kPolls; ++n) {
         const uint32_t status = io->obs_read(io->ctx, ch + kStatus);
-        if (status & 0xeu) return PwSpmiIoError;
+        if (status & 0xeu) return status & 4u ? PwSpmiDenied : status & 8u ? PwSpmiDropped : PwSpmiIoError;
         if (status & 1u) {
             *value = (uint8_t)io->obs_read(io->ctx, ch + kRdata0);
             return PwSpmiOk;
@@ -76,7 +76,7 @@ static int chan_write8(const PwSpmiIo *io, unsigned apid, uint8_t reg, uint8_t v
     io->chan_write(io->ctx, apid, kCmd, (uint32_t)kOpWrite << 27 | (uint32_t)reg << 4);
     for (unsigned n = 0; n < kPolls; ++n) {
         const uint32_t status = io->chan_read(io->ctx, apid, kStatus);
-        if (status & 0xeu) return PwSpmiIoError;
+        if (status & 0xeu) return status & 4u ? PwSpmiDenied : status & 8u ? PwSpmiDropped : PwSpmiIoError;
         if (status & 1u) return PwSpmiOk;
         io->delay_us(io->ctx, 1);
     }

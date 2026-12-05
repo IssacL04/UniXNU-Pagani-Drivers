@@ -57,12 +57,12 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     sustainLevel_=config.sustainKhz?levelAtMost(config.sustainKhz):table.count;
     setAcd(config.acd);
     /* Until a sensor reads valid the zone is Unknown: start under its cap; the first reading decides (design: the top at once
-     * when it is at least 5 C below the target). The annibale rule starts cool, as the K90 port does; the first window's
+     * when it is at least 5 C below the target). Annibale without explicit ttarget starts cool; the first window's
      * reading decides (no usable reading: 160 MHz at once). */
     thermalFloor_=levelAtLeast(config.thermalFloorKhz);
     emergencyLevel_=levelAtMost(config.thermalEmergencyKhz);
     unreadableLevel_=levelAtMost(Sm8750ThermalUnreadableCapKhz);
-    thermalCeiling_=annibale_?table_.count:unreadableLevel_;
+    thermalCeiling_=annibale_ && !config_.thermalTargetGiven?table_.count:unreadableLevel_;
     filtered16_=trendRef16_=0;filterValid_=emergency_=false;trend_=0;trendAt_=coolSince_=recoverAt_=0;
     __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
     policy_=level_;
@@ -503,7 +503,7 @@ void A830Dcvs::sampleThermal(uint64_t now)
     if(thermal_.ever_valid)stats_.tempDeci=thermal_.last_deci;
     stats_.zone=uint8_t(thermal_.zone);
     const bool wasLimiting=thermalCeiling_<knobCeiling_;
-    if(annibale_) {
+    if(annibale_ && !config_.thermalTargetGiven) {
         /* annibale (kernel-sequences 13, K90's processor rule applied to the GPU): hot at 70 C or without a usable reading
          * (the zone keeps the last valid one through short VALID gaps), cool again only below 60 C; hot holds 160 MHz, down
          * at once and back at once, as its speed rule does. */
@@ -583,7 +583,8 @@ void A830Dcvs::thermalLoop(uint64_t now)
 
 bool A830Dcvs::thermalPressure() const
 {
-    return !annibale_ && filterValid_ && filtered16_>=(config_.thermalTargetDeci-config_.thermalBandDeci)*16;
+    return (!annibale_ || config_.thermalTargetGiven) && filterValid_ &&
+           filtered16_>=(config_.thermalTargetDeci-config_.thermalBandDeci)*16;
 }
 
 void A830Dcvs::publishThermal(bool active)
@@ -661,7 +662,7 @@ void A830Dcvs::periodic(uint64_t now)
     uint16_t residency[Adreno830LevelMax];
     for(unsigned i=0;i<table_.count;++i)residency[i]=uint16_t(stats_.residency[i+1]);
     if(thermal_.ever_valid)adreno830_status_temperature(stats_.tempDeci);   /* " <t>C" at the end of the RUN row */
-    if(!annibale_) {   /* the design loop on the DCVS row: " T<target><trend>", "!" in an emergency */
+    if(!annibale_ || config_.thermalTargetGiven) {   /* " T<target><trend>", "!" in an emergency */
         const uint32_t trend=!filterValid_?A830StatusTrendNone:trend_>0?A830StatusTrendRising:trend_<0?A830StatusTrendFalling
                                                                                                       :A830StatusTrendSteady;
         adreno830_status_thermal(config_.thermalTargetDeci,trend,emergency_?A830StatusThermalEmergency:0u);

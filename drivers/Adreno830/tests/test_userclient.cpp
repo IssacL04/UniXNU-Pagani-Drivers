@@ -63,7 +63,7 @@ static int cacquire(void *c,volatile uint32_t *w,size_t bytes)
 static uint64_t cnow(void *c){CHECK(c==&cp);return clock_us;}
 static int cidle(void *c){CHECK(c==&cp);clock_us+=1000;return 0;}
 struct Path {
-    NativeAdrenoMemory tables;
+    NativeAdrenoTablePages tables;
     ArmSmmu4KLiveArena arena;
     ArmSmmu4KLiveState state{};
     ArmSmmu4KLiveVisibility visibility;
@@ -102,13 +102,11 @@ static int exposed(Path &p,uint32_t output_bits=36)
 {
     smmuReset();cp=CpPeer{};clock_us=0;
     std::memset(ringmem,0xef,sizeof(ringmem));std::memset(fencemem,0,sizeof(fencemem));
-    int status=p.tables.allocate(32*4096,40,true,32*4096);
-    if(status)return failed(1,status);
-    status=NativeAdrenoPrepareSmmuMemory(&p.tables,32,40,Base,ArenaBytes,0,16,&p.arena,&p.state,&p.visibility);
+    int status=NativeAdrenoPrepareSmmuMemory(&p.tables,32,40,Base,ArenaBytes,0,16,&p.arena,&p.state,&p.visibility);
     if(status)return failed(2,status);
-    context=(ArmSmmu4KContextConfig){.lower=&p.arena.config,.lower_tables=&p.state.tables,
+    context=(ArmSmmu4KContextConfig){.lower=&p.arena.config,.upper=nullptr,.lower_tables=&p.state.tables,.upper_tables=nullptr,
         .id0=mmio[0x20/4],.id2=mmio[0x28/4],.asid=1,.coherent_walk=1,
-        .stall_on_fault=0,.continue_after_fault=1};
+        .stall_on_fault=0,.continue_after_fault=1,.ttbr0_switched=0};
     ArmSmmu4KContextConfig actual=context;
     CHECK(ArmSmmu4KEncodeContext(&actual,&context_image)==ArmSmmu4KSuccess);
     mmio[0x1008/4]=context_image.cbar;mmio[0x1808/4]=context_image.cba2r;
@@ -712,8 +710,10 @@ int main()
         CHECK(p.execbuf.attachLocks(&locks)==kIOReturnSuccess);
         fixture.allocation_hook=[](unsigned,size_t) {++(depth[1]?allocUnder:allocOutside);};
         gMemoryDepth=&depth[1];gPagesUnder=gPagesOutside=0;
+        const size_t oldTablePages=p.tables.pageCount();
         const uint64_t handle=allocMapped(p.client,4096,Base);
-        CHECK(taken[1]==1 && allocOutside==1 && !allocUnder && gPagesOutside==1 && !gPagesUnder);   /* the pool step alone locked */
+        const size_t tableAllocs=p.tables.pageCount()-oldTablePages;
+        CHECK(taken[1]==1 && allocOutside==1+tableAllocs && !allocUnder && gPagesOutside==1 && !gPagesUnder);   /* the pool step alone locked */
         NativeAdrenoAbiSubmit submit{};submit.buffer_count=1;submit.buffers[0]={handle,Base,256};
         NativeAdrenoAbiSubmitReply reply{};
         const int ring_before=taken[0];
@@ -724,9 +724,9 @@ int main()
               !depth[1]);
         /* 128 KiB: the contiguous attempt outside the lock; then that attempt refused and the scattered fallback, both outside it. */
         NativeAdrenoAbiBoAlloc big{128u<<10,12,0};NativeAdrenoAbiBoAllocReply first{},second{};
-        CHECK(p.client.allocBo(&big,&first)==kIOReturnSuccess && taken[1]==2 && allocOutside==2 && gPagesOutside==3);
+        CHECK(p.client.allocBo(&big,&first)==kIOReturnSuccess && taken[1]==2 && allocOutside==2+tableAllocs && gPagesOutside==3);
         fixture.allocation_fail_count=1;
-        CHECK(p.client.allocBo(&big,&second)==kIOReturnSuccess && !fixture.allocation_fail_count && taken[1]==3 && allocOutside==4 &&
+        CHECK(p.client.allocBo(&big,&second)==kIOReturnSuccess && !fixture.allocation_fail_count && taken[1]==3 && allocOutside==4+tableAllocs &&
               gPagesOutside==4 && !allocUnder && !gPagesUnder);
         void *task=reinterpret_cast<void *>(0x77);
         NativeAdrenoAbiBoImport ir{0x30000000,2*4096};NativeAdrenoAbiBoAllocReply im{};

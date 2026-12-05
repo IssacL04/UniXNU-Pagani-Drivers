@@ -255,6 +255,7 @@ constexpr PmuPin kPmuVregMap[] = {
 // The chip's reference clock: pagani-linux's PMU node takes RPMH_RF_CLK1 (rpmhcc index 6, also BT's bt_rf_clk1); cnss's
 // WLAN node lists no clock (kUnknown whether RF_CLK1 is on without the BT driver: morning-facts.sh reads clk_summary).
 constexpr const char *kRefClock = "RPMH_RF_CLK1";
+constexpr const char *kRefClockResource = "rfclka1"; // sun/pineapple clk-rpmh: VRM +4 = 1, also used by PaganiBt.
 constexpr unsigned kPmuPowerUpDelayMs = 50;        // pwrseq-qcom-wcn (wcn7850/peach): after WLAN_EN high (kMainline/kPagani)
 constexpr unsigned kWlanEnDelayUs = 1000;          // cnss2 WLAN_ENABLE_DELAY after selecting wlan_en_active
 
