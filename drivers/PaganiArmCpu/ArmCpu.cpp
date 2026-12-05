@@ -91,6 +91,24 @@ volatile int32_t armcpu_smp_psci_rc[8];
 
 #define ARMCPU_SMP_SLOTS 8
 
+#if VERSION_MAJOR >= 24
+// ml_processor_register boots each CPU on this IOCPU platform. Darwin's scheduler
+// requires exactly one completion after registration has returned for every usable CPU.
+static void noteCpuRegistration (unsigned int cpu)
+{
+  static uint32_t registered;
+  const unsigned count = ml_get_topology_info ()->num_cpus;
+  if (count > ARMCPU_SMP_SLOTS || cpu >= count) { return; }
+  const uint32_t all = (1u << count) - 1;
+  const uint32_t bit = 1u << cpu;
+  const uint32_t before = __atomic_fetch_or (&registered, bit, __ATOMIC_ACQ_REL);
+  if (before != all && (before | bit) == all) {
+    ml_cpu_init_completed ();
+    IOService::publishResource (gIOAllCPUInitializedKey, kOSBooleanTrue);
+  }
+}
+#endif
+
 class ArmCpu : public IOCPU {
   OSDeclareDefaultStructors (ArmCpu)
   OSSharedPtr<IOMemoryMap> distributor;
@@ -931,7 +949,7 @@ bool ArmCpu::start (IOService *provider)
     if (cpuName == nullptr) { return false; }
     retain ();
     __atomic_store_n (&gPending[logicalId], this, __ATOMIC_RELEASE);
-    if (gBootRegistered != 0) { drainPending (); }
+    if (__atomic_load_n (&gBootRegistered, __ATOMIC_ACQUIRE) != 0) { drainPending (); }
     return true;
   } else {
     uint64_t bootMpidr;
@@ -975,6 +993,9 @@ bool ArmCpu::start (IOService *provider)
   if (!bootInitialized) { initCPU (true); }
   idleStart ();   // pagani-idle: probe and self-test on this CPU while the secondaries are still off
   registerService ();
+#if VERSION_MAJOR >= 24
+  noteCpuRegistration (logicalId);
+#endif
   __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
   drainPending ();
   cpufreqStart ();
@@ -1011,6 +1032,8 @@ bool ArmCpu::finishSecondary (void)
   registerService ();
 #if VERSION_MAJOR < 24
   startSecondary ();
+#else
+  noteCpuRegistration (logicalId);
 #endif
   return true;
 }

@@ -6,6 +6,8 @@ Current state: starts the CPU, GIC and timer on sheng and on the QEMU virt machi
 
 Linked into XNU by `unixnu build kernel`.
 
+On the Darwin 24 IOCPU path, XNU starts each processor inside `ml_processor_register`. After successful registration of every usable logical CPU, ArmCpu calls `ml_cpu_init_completed`. XNU waits for first boot to finish before ArmCpu publishes `IOAllCPUInitialized`.
+
 Shared peripheral interrupts for drivers (C exports): `armcpu_spi_attach` (Group 1, priority 0xA0, routed to the boot CPU,
 enabled; the handler runs before the EOI and clears its level source), `armcpu_spi_count`, and `armcpu_spi_disable` /
 `armcpu_spi_enable` (GICD_ICENABLER with RWP / GICD_ISENABLER) for a line the caller attached; the slot stays, so a storm
