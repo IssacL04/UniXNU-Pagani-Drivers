@@ -1082,6 +1082,9 @@ static uint32_t be32w (const uint8_t *at)
 }
 
 #include "RootLayout.h"
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+#include "RootPolicy.h"
+#endif
 
 static bool readSelectedRootLayout (RootLayout *layout, const char **why)
 {
@@ -1223,7 +1226,7 @@ class NativeUfsBlock : public IOBlockStorageDevice {
   struct vr_view verified = {};
   vm_offset_t verifiedStorage = 0;
   vm_size_t verifiedStorageBytes = 0;
-  bool configureVerification ();
+  bool configureVerification (const RootWindow &window);
 #endif
 public:
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
@@ -1231,7 +1234,7 @@ public:
   bool signedVolumeUuid (char out[37]) const;
 #endif
   const char *windowLabel () const { return label; }
-  bool configure (const char *name, uint64_t absoluteOffset, uint64_t size);
+  bool configure (const RootWindow &window, uint64_t absoluteOffset);
   bool start (IOService *provider) override;
   void free () override;
   IOReturn doEjectMedia () override { return kIOReturnUnsupported; }
@@ -1291,14 +1294,14 @@ static void rootDiagnosticFailure (const char *reason)
   panic ("%s", gRootDiagnosticText);
 }
 
-bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint64_t size)
+bool NativeUfsBlock::configure (const RootWindow &window, uint64_t absoluteOffset)
 {
-  if (!name || !ufsWindowGeometry (absoluteOffset, size)) {
+  if (!ufsWindowGeometry (absoluteOffset, window.size)) {
     return false;
   }
-  strlcpy (label, name, sizeof (label));
+  strlcpy (label, window.name, sizeof (label));
   absolute = absoluteOffset;
-  bytes = size;
+  bytes = window.size;
   windowLock = IOLockAlloc ();
   if (!windowLock) return false;
   bounce = static_cast<uint8_t *> (IOMalloc (kDataMax));
@@ -1308,7 +1311,7 @@ bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint6
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
   // Reads are served only after each 4096-byte integrity block verifies against the owner-signed
   // policy; without a matching policy the device is never published.
-  return configureVerification ();
+  return configureVerification (window);
 #else
   return true;
 #endif
@@ -1321,43 +1324,19 @@ volatile uint64_t native_ufs_verify_ticks = 0, native_ufs_read_ticks = 0;
 static inline uint64_t timerTicks (void) {uint64_t v; __asm__ volatile ("isb\n\tmrs %0, cntpct_el0" : "=r" (v)); return v;}
 volatile uint32_t native_ufs_integrity_failures = 0;
 
-bool NativeUfsBlock::configureVerification ()
+bool NativeUfsBlock::configureVerification (const RootWindow &window)
 {
   gRootDiagnostic.stage = "policy selection";
   gRootDiagnostic.windowBytes = bytes;
   gRootDiagnostic.policyCount = verified_root_policy_count;
   gRootDiagnostic.verify = 0xffffffff;
-  // Select the one policy whose signed image size equals this window; two matches are refused.
-  const uint8_t *manifest = nullptr;
-  uint64_t manifestBytes = 0;
-  if (!verified_root_policy_count || verified_root_policy_count > 16) {
-    gRootDiagnostic.stage = "policy count invalid";
+  const char *why = nullptr;
+  const auto *policy = ufsSelectPolicy (window, verified_root_policies, verified_root_policy_count, &why);
+  if (!policy) {
+    gRootDiagnostic.stage = why;
     return false;
   }
-  for (uint64_t index = 0; index < verified_root_policy_count; ++index) {
-    const NativeVerifiedBlockPolicy &policy = verified_root_policies[index];
-    if (!policy.manifest || policy.manifestBytes < VR_HEADER_BYTES + VR_SIGNATURE_BYTES) {
-      gRootDiagnostic.stage = "policy envelope invalid";
-      return false;
-    }
-    uint64_t imageBytes = 0;
-    for (unsigned i = 0; i < 8; ++i) {
-      imageBytes |= static_cast<uint64_t> (policy.manifest[24 + i]) << (8 * i);
-    }
-    if (imageBytes != bytes) {
-      continue;
-    }
-    if (manifest) {
-      gRootDiagnostic.stage = "duplicate capacity-matching policy";
-      return false;
-    }
-    manifest = policy.manifest;
-    manifestBytes = policy.manifestBytes;
-  }
-  if (!manifest) {
-    gRootDiagnostic.stage = "no capacity-matching policy";
-    return false;
-  }
+  const uint64_t manifestBytes = policy->manifestBytes;
   gRootDiagnostic.stage = "policy storage";
   vm_size_t tableBytes = round_page (static_cast<vm_size_t> (manifestBytes));
   if (tableBytes < manifestBytes || tableBytes > UINT64_MAX - 4096) {
@@ -1370,7 +1349,7 @@ bool NativeUfsBlock::configureVerification ()
                   static_cast<kma_flags_t> (KMA_KOBJECT | KMA_DATA), VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
     return false;
   }
-  memcpy (reinterpret_cast<void *> (verifiedStorage), manifest, manifestBytes);
+  memcpy (reinterpret_cast<void *> (verifiedStorage), policy->manifest, manifestBytes);
   uint8_t *key = reinterpret_cast<uint8_t *> (verifiedStorage + tableBytes);
   memcpy (key, verified_root_key, VR_KEY_BYTES);
   gRootDiagnostic.stage = "policy read-only protection";
@@ -1382,7 +1361,9 @@ bool NativeUfsBlock::configureVerification ()
   int status = vr_open (reinterpret_cast<const uint8_t *> (verifiedStorage), manifestBytes, key, 1,
                         &vr_xnu_crypto, &verified);
   gRootDiagnostic.verify = static_cast<uint32_t> (status);
-  return status == VR_OK && verified.image_bytes == bytes;
+  if (status != VR_OK) return false;
+  gRootDiagnostic.stage = "signed window identity";
+  return ufsSignedWindowMatches (window, verified);
 }
 
 bool NativeUfsBlock::authenticatesVolume (const char *uuid, uint8_t *manifestDigest) const
@@ -1947,7 +1928,7 @@ bool NativeUfs::startRoot (IOService *provider)
       gPendingUuid[index][0] = 0;
       uint64_t absolute = layout->userdataFirst * 4096ULL + layout->window[index].offset;
       if (!device || !device->init (static_cast<OSDictionary *> (nullptr)) ||
-          !device->configure (layout->window[index].name, absolute, layout->window[index].size)) return false;
+          !device->configure (layout->window[index], absolute)) return false;
       gRootDiagnostic.stage = "root window attachment";
       if (!device->attach (owner)) return false;
       gPendingAttached[index] = true;
