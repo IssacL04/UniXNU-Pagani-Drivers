@@ -277,7 +277,17 @@ static void test_clock(void)
     CHECK(prtc_clock_get(&c, 0, 0, 30) == NOW + 30 && c.from == PRTC_FROM_NONE);
     CHECK(prtc_clock_get(&c, 0, 0, 90) == NOW + 90);
     /* It comes back: the offset is fixed then. */
-    CHECK(prtc_clock_get(&c, 1, 1, 91) == NOW);
+    CHECK(prtc_clock_get(&c, 1, 1, 91) == NOW + 91);
+
+    /* An uncalibrated recovery preserves elapsed time. A valid measured offset can correct it. */
+    prtc_clock_start(&c, 0, 0, NOW);
+    CHECK(prtc_clock_get(&c, 0, 0, 30) == NOW + 30);
+    CHECK(prtc_clock_get(&c, 1, (uint32_t)NOW + 5, 31) == NOW + 31);
+    prtc_clock_start(&c, 1, NOW - 100, NOW);
+    CHECK(prtc_clock_get(&c, 0, 0, 30) == NOW + 30);
+    CHECK(prtc_clock_get(&c, 1, 105, 31) == NOW + 5 && c.from == PRTC_FROM_ARG);
+    prtc_clock_set(&c, 0, 0, 32, 100);
+    CHECK(prtc_clock_get(&c, 1, (uint32_t)NOW, 35) == 103 && c.from == PRTC_FROM_SET);
 
     /* Without a floor as well: the uptime, as the calendar has it today. */
     prtc_clock_start(&c, 0, 0, 0);
@@ -306,13 +316,13 @@ static void test_clock(void)
     prtc_clock_start(&c, 1, 100, 0);
     prtc_clock_set(&c, 0, 0, 40, NOW);
     CHECK(prtc_clock_get(&c, 0, 0, 50) == NOW + 10);
-    CHECK(prtc_clock_get(&c, 1, 9, 60) == NOW && !c.have_arg && c.from == PRTC_FROM_FLOOR);
+    CHECK(prtc_clock_get(&c, 1, 9, 60) == NOW + 20 && !c.have_arg && c.from == PRTC_FROM_SET);
 
     /* The same after a good read: the offset that was known is gone. */
     prtc_clock_start(&c, 1, 100, 0);
     CHECK(prtc_clock_get(&c, 1, 1000, 1) == 1100);
     prtc_clock_set(&c, 0, 0, 40, NOW);
-    CHECK(!c.known && prtc_clock_get(&c, 1, 1040, 41) == NOW && c.from == PRTC_FROM_FLOOR);
+    CHECK(!c.known && prtc_clock_get(&c, 1, 1040, 41) == NOW + 1 && c.from == PRTC_FROM_SET);
 
     /* What cannot be a time changes nothing. */
     prtc_clock_start(&c, 1, 100, 0);
@@ -326,6 +336,22 @@ static void test_clock(void)
     prtc_clock_start(&c, 0, 0, 0);
     prtc_clock_set(&c, 1, 5, 0, 0);
     CHECK(c.known && c.offset == -5 && prtc_clock_get(&c, 1, 5, 0) == 0);
+}
+
+static void test_rtc_resource(void)
+{
+    const int errors[] = {PRTC_EIO, PRTC_ENODEV, PRTC_EDISABLED, PRTC_ETIMEDOUT, PRTC_EUNSTABLE};
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+        PrtcResource state = PRTC_INACTIVE;
+        CHECK(!prtc_resource_ready(&state, 0, PRTC_OK) && state == PRTC_INACTIVE);
+        CHECK(!prtc_resource_ready(&state, 1, errors[i]) && state == PRTC_WAITING);
+        CHECK(!prtc_resource_ready(&state, 0, errors[i]));
+        CHECK(prtc_resource_ready(&state, 0, PRTC_OK) && state == PRTC_PUBLISHED);
+        CHECK(!prtc_resource_ready(&state, 1, PRTC_OK));
+        CHECK(!prtc_resource_ready(&state, 0, PRTC_OK));
+    }
+    PrtcResource state = PRTC_INACTIVE;
+    CHECK(prtc_resource_ready(&state, 1, PRTC_OK) && state == PRTC_PUBLISHED);
 }
 
 static void test_calendar(void)
@@ -373,6 +399,7 @@ int main(void)
     test_read();
     test_floor();
     test_clock();
+    test_rtc_resource();
     test_calendar();
     test_halt();
     printf("PASS: %u checks: RTC decode, the channel lookup, reads with a carry at every point, every arbiter failure, the offset and the floor, "

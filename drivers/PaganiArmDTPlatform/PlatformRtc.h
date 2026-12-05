@@ -48,6 +48,16 @@ enum {
     PRTC_EUNSTABLE = -85                /* no two whole reads agreed */
 };
 
+/* The caller holds the calendar lock. Announce a registered platform's clock on its first stable hardware sample. */
+typedef enum { PRTC_INACTIVE, PRTC_WAITING, PRTC_PUBLISHED } PrtcResource;
+static inline int prtc_resource_ready(PrtcResource *state, int platform_started, int read_status)
+{
+    if (platform_started && *state == PRTC_INACTIVE) *state = PRTC_WAITING;
+    if (*state != PRTC_WAITING || read_status != PRTC_OK) return 0;
+    *state = PRTC_PUBLISHED;
+    return 1;
+}
+
 /* Where the offset came from, for the log. */
 enum { PRTC_FROM_NONE, PRTC_FROM_RAW, PRTC_FROM_ARG, PRTC_FROM_FLOOR, PRTC_FROM_SET };
 
@@ -163,8 +173,19 @@ static inline int64_t prtc_clock_get(PrtcClock *clock, int ok, uint32_t raw, uin
         if (!clock->known) {
             int64_t offset = clock->have_arg ? clock->arg : 0;
             uint8_t from = clock->have_arg ? PRTC_FROM_ARG : PRTC_FROM_RAW;
-            if ((int64_t)raw + offset < clock->floor) {
-                offset = clock->floor - (int64_t)raw;
+            const int64_t candidate = (int64_t)raw + offset;
+            int64_t floor = clock->floor;
+            if (clock->anchored) {
+                const int64_t running = clock->anchor_utc + (int64_t)(uptime - clock->anchor_uptime);
+                if (clock->from == PRTC_FROM_SET) {
+                    offset = running - (int64_t)raw;
+                    from = PRTC_FROM_SET;
+                } else if (!clock->have_arg || candidate < floor) {
+                    floor = running;
+                }
+            }
+            if (from != PRTC_FROM_SET && candidate < floor) {
+                offset = floor - (int64_t)raw;
                 from = PRTC_FROM_FLOOR;
             }
             clock->offset = offset;
@@ -184,19 +205,18 @@ static inline int64_t prtc_clock_get(PrtcClock *clock, int ok, uint32_t raw, uin
     return utc;
 }
 
-/* A time set from iOS: the offset in memory, no write to the PMIC. With the RTC unreadable it becomes the floor of its next good read. */
+/* A time set from iOS: the offset in memory, no write to the PMIC. A time set without a hardware sample advances with uptime until the next sample can establish the offset. */
 static inline void prtc_clock_set(PrtcClock *clock, int ok, uint32_t raw, uint64_t uptime, int64_t utc)
 {
     if (!prtc_usable(utc) || utc < 0) return;
     if (ok) {
         clock->offset = utc - (int64_t)raw;
-        clock->from = PRTC_FROM_SET;
         clock->known = 1;
     } else {
-        clock->floor = utc;
         clock->have_arg = 0;
         clock->known = 0;
     }
+    clock->from = PRTC_FROM_SET;
     clock->anchor_utc = utc;
     clock->anchor_uptime = uptime;
     clock->anchored = 1;

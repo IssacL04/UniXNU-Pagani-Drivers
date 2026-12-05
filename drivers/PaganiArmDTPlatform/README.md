@@ -15,9 +15,11 @@ All of them are off by default: without them the driver behaves as before.
 | `pagani-halt=1` | `haltRestart` handles restart and power off. Restart, panic restart: BootProgress's reset (its records, watchdog handling and PSCI choice). Power off: PSCI SYSTEM_OFF on the same path. |
 | `pagani-halt=2` | The same, but a power off restarts too: the phone comes back to Android and the DRAM log stays readable. |
 | `pagani-rtc=1` | The calendar comes from the PMK8550 RTC, read only over the SPMI observer. `setGMTTimeOfDay` changes an offset in memory. |
-| `pagani-rtc-offset=<seconds>` | With `pagani-rtc=1`: UTC minus the RTC's count, negative allowed. Measure it under Android: `date +%s` minus `/sys/class/rtc/rtc0/since_epoch`. Without it the first read starts at `/chosen/pagani-build-time`. |
+| `pagani-rtc-offset=<seconds>` | With `pagani-rtc=1`: UTC minus the RTC's count, negative allowed. Measure it under Android: `date +%s` minus `/sys/class/rtc/rtc0/since_epoch`. Without it the raw count is used with `/chosen/pagani-build-time` as a lower bound. |
 
 `PlatformHalt.h` and `PlatformRtc.h` hold the facts and the logic, and say where they come from. BootProgress handles shutdown when its log hooks are linked. The standalone Darwin 24 platform uses the boot device tree’s `/psci/method` for SYSTEM_OFF or SYSTEM_RESET. An unavailable conduit or a returning firmware call reports failure to XNU.
+
+Darwin 24 waits for the `IORTC` resource before reading the platform calendar. With `pagani-rtc=1`, the platform publishes that resource after a successful hardware sample. A failed read leaves the resource pending. The calendar advances from its last reading or configured floor using uptime, and a later successful read can publish the resource.
 
 ## Tests
 

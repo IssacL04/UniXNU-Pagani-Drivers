@@ -24,6 +24,7 @@
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSIterator.h>
+#include <libkern/version.h>
 #include <pexpert/pexpert.h>
 
 #include "PlatformHalt.h"
@@ -195,7 +196,10 @@ struct RtcState {
   PrtcClock clock;
   RtcWindow core, cnfg, obs;
   int apid;
-  bool enabled, resolved;
+  bool enabled;
+#if VERSION_MAJOR >= 24
+  PrtcResource resource;
+#endif
 };
 }
 
@@ -241,7 +245,6 @@ static const PrtcIo gRtcIo = {nullptr, rtcCore, rtcCnfg, rtcObsRead, rtcObsWrite
 // Under gRtc.lock.
 static void rtcResolve (void)
 {
-  gRtc.resolved = true;
   gRtc.apid = PRTC_ENODEV;
   if (rtcMap (gRtc.core, PRTC_CORE_BASE, PRTC_CORE_BYTES) && rtcMap (gRtc.cnfg, PRTC_CNFG_BASE, PRTC_CNFG_BYTES) &&
       rtcMap (gRtc.obs, PRTC_OBS_BASE, PRTC_OBS_BYTES)) {
@@ -257,7 +260,7 @@ static void rtcResolve (void)
 // Under gRtc.lock.
 static int rtcRead (uint32_t *raw, uint8_t *control)
 {
-  if (!gRtc.resolved) {
+  if (gRtc.obs.regs == nullptr) {
     rtcResolve ();
   }
   return gRtc.apid < 0 ? gRtc.apid : prtc_read_raw (&gRtcIo, gRtc.apid, raw, control);
@@ -280,15 +283,25 @@ static void rtcLog (const char *what, int rc, uint32_t raw, uint8_t control, con
   boot_progress_trace (line);
 }
 
-static int64_t rtcSeconds (void)
+static int64_t rtcSeconds (bool platformStarted = false)
 {
   uint32_t raw = 0;
   uint8_t control = 0;
   IOLockLock (gRtc.lock);
   const int rc = rtcRead (&raw, &control);
+#if VERSION_MAJOR >= 24
+  const bool publish = prtc_resource_ready (&gRtc.resource, platformStarted, rc);
+#else
+  (void)platformStarted;
+#endif
   const int64_t utc = prtc_clock_get (&gRtc.clock, rc == PRTC_OK, raw, rtcUptime ());
   const PrtcClock clock = gRtc.clock;
   IOLockUnlock (gRtc.lock);
+#if VERSION_MAJOR >= 24
+  if (publish) {
+    IOService::publishResource ("IORTC");
+  }
+#endif
   rtcLog ("get", rc, raw, control, clock, utc);
   return utc;
 }
@@ -393,6 +406,10 @@ bool ArmDTPlatform::start (IOService *provider)
     return false;
   }
   if (gRtc.enabled) {
+#if VERSION_MAJOR >= 24
+    // IOStartIOKit waits for IORTC before reading the platform calendar.
+    rtcSeconds (true);
+#endif
     thread_t thread = THREAD_NULL;
     if (kernel_thread_start (rtcLateCheck, nullptr, &thread) == KERN_SUCCESS) {
       thread_deallocate (thread);
