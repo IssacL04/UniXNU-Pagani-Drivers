@@ -41,7 +41,7 @@ ADSP_PORTABLE = ['QcomSmem.c', 'QcomSmp2p.c', 'QcomGlink.c', 'QcomQrtr.c', 'Qcom
 
 def build(out, name, sources, extra=()):
     exe = out / name
-    subprocess.run(['cc', *CFLAGS, *extra, *map(str, sources), '-o', str(exe)], check=True)
+    subprocess.run(['cc', *CFLAGS, *map(str, sources), *extra, '-o', str(exe)], check=True)
     return exe
 
 

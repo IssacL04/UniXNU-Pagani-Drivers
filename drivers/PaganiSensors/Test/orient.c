@@ -65,7 +65,7 @@ static void hysteresis(void)
 {
     SnoState s;
     uint64_t t = 0;
-    const double r = M_PI / 180.0;
+    const double r = acos(-1.0) / 180.0;
     sno_init(&s);
     CHECK(hold(&s, &t, 0, -1, 0, 400) == SNO_PORTRAIT);
     /* tilting toward landscape: portrait holds to the diagonal and 7 degrees beyond it */
@@ -90,7 +90,7 @@ static void dead_zones(void)
     CHECK(hold(&s, &t, 0, 0, 0, 2000) == -1);
     CHECK(hold(&s, &t, 0, 0, 7.9, 2000) == -1);
     /* between flat and upright (60 degrees from flat is still flat enough to be neither, at a diagonal in x/y): no change */
-    const double r = M_PI / 180.0;
+    const double r = acos(-1.0) / 180.0;
     CHECK(hold(&s, &t, sin(66 * r) * sin(45 * r), sin(66 * r) * cos(45 * r), -cos(66 * r), 2000) == -1);
     /* the extremes of the input do not overflow anything */
     static const int32_t edge[] = {INT32_MIN, INT32_MAX, -1, 0, 1, 1 << 19, -(1 << 19), (1 << 19) + 1};
@@ -128,7 +128,7 @@ static void noise(void)
 /* Every direction of the sphere from a fresh state, against the geometry the header promises. */
 static void sphere(void)
 {
-    const double r = M_PI / 180.0;
+    const double r = acos(-1.0) / 180.0;
     unsigned shown = 0;
     for (int polar = 0; polar <= 180; polar += 3) {
         for (int azimuth = 0; azimuth < 360; azimuth += 3) {
