@@ -16,7 +16,7 @@ extern "C" {
 #include <GeniSpi.h>
 }
 
-#include "Reports.h"
+#include "ReportTransport.h"
 #include "HidEvents.h"
 #include "Drv2Lock.h"
 #include "InputScript.h"
@@ -314,11 +314,10 @@ class PaganiInput : public IOHIDDevice {
             IOReturn rc=bindTouchEvents();
             if (rc) {observe(rc==kIOReturnNotReady?"HID wait":"HID bind",rc);return false;}
         }
-        auto buffer=IOBufferMemoryDescriptor::withBytes(bytes,size,kIODirectionNone);
-        IOReturn rc=buffer?handleReport(buffer,0,0):kIOReturnNoMemory;
+        IOReturn rc=paganiSubmitInput(*this,bytes,size);
         if (!rc) ++reports;
         observe("HID report",rc);
-        OSSafeReleaseNULL(buffer);return rc==kIOReturnSuccess;
+        return rc==kIOReturnSuccess;
     }
     bool flushTouch() {
         if (!pendingTouch) return true;
@@ -449,10 +448,7 @@ public:
     OSString *newTransportString() const override {return OSString::withCString(touch?"SPI":"SPMI");}
     OSString *newProductString() const override {return OSString::withCString(touch?"Pagani S3910":"Pagani buttons");}
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
-        if (!out) return kIOReturnBadArgument;
-        *out=IOBufferMemoryDescriptor::withBytes(touch?touchDescriptor:buttonsDescriptor,
-            touch?sizeof touchDescriptor:sizeof buttonsDescriptor,kIODirectionNone);
-        return *out?kIOReturnSuccess:kIOReturnNoMemory;
+        return paganiNewReportDescriptor(touch,out);
     }
     bool start(IOService *provider) override {
         observe("work loop");
