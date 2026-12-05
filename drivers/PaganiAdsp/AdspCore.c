@@ -878,23 +878,27 @@ PaganiAdspChannel *pagani_adsp_core_channel(PaganiAdspCore *c, const PaganiAdspC
     return ch;
 }
 
-int pagani_adsp_core_send(PaganiAdspCore *c, PaganiAdspChannel *ch, const void *data, uint32_t length)
+int pagani_adsp_core_enqueue_locked(PaganiAdspCore *c, PaganiAdspChannel *ch, const void *data, uint32_t length)
 {
     if (!c || !ch || !data || !length) return PaganiAdspArgument;
     if (length > ch->max_message) return PaganiAdspTooBig;
     if (c->dead || c->glink_stopped || c->status.crashed) return PaganiAdspDown;
-    c->ops->lock(CTX);
-    if (ch->count == ch->depth) {
-        c->ops->unlock(CTX);
-        return PaganiAdspFull;
-    }
+    if (ch->count == ch->depth) return PaganiAdspFull;
     uint8_t *slot = ch->queue + (size_t)((ch->head + ch->count) % ch->depth) * (4u + ch->max_message);
     pagani_copy(slot, &length, 4);
     pagani_copy(slot + 4, data, length);
     ch->count++;
-    c->ops->unlock(CTX);
-    if (c->ops->wake) c->ops->wake(CTX);
     return PaganiAdspOk;
+}
+
+int pagani_adsp_core_send(PaganiAdspCore *c, PaganiAdspChannel *ch, const void *data, uint32_t length)
+{
+    if (!c) return PaganiAdspArgument;
+    c->ops->lock(CTX);
+    const int rc = pagani_adsp_core_enqueue_locked(c, ch, data, length);
+    c->ops->unlock(CTX);
+    if (rc == PaganiAdspOk && c->ops->wake) c->ops->wake(CTX);
+    return rc;
 }
 
 void pagani_adsp_core_status(PaganiAdspCore *c, PaganiAdspStatus *out)

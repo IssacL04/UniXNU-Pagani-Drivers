@@ -66,8 +66,9 @@ typedef struct {
     uint32_t queue_depth;         /* 0: PAGANI_ADSP_DEFAULT_QUEUE; at most PAGANI_ADSP_MAX_QUEUE */
 } PaganiAdspChannelConfig;
 
-/* Registers a channel; null when the driver is off, out of channel slots or memory, or on a bad argument. A name may be registered once. */
+/* Start the authenticated DSP worker when selected by the board boot arguments. */
 void pagani_adsp_start(void);
+/* Registers a channel; null when the driver is off, out of channel slots or memory, or on a bad argument. A name may be registered once. */
 PaganiAdspChannel *pagani_adsp_channel(const char *name, uint32_t intent_size, uint32_t intent_count, int initiator,
                                        const PaganiAdspClient *client, void *context);
 PaganiAdspChannel *pagani_adsp_channel_config(const PaganiAdspChannelConfig *config, const PaganiAdspClient *client, void *context);
@@ -169,6 +170,26 @@ int pagani_adsp_qrtr_lookup(uint32_t service, uint32_t instance, PaganiAdspQrtrS
 int pagani_adsp_qrtr_send(PaganiAdspQrtrPort *port, uint32_t node, uint32_t to_port, const void *data, uint32_t length);
 /* Closes the port: DEL_CLIENT (and DEL_SERVER for an announced server) to the DSP; the handle must not be used afterwards. */
 void pagani_adsp_qrtr_close(PaganiAdspQrtrPort *port);
+
+/* Receive several QMI connections on one worker and one service generation.
+ * Timestamp and signal run under the registry lock. They may only sample the
+ * clock and wake the worker. Poll, send and close are serialized by the owner.
+ * Close drains references to both callbacks before returning. */
+typedef struct PaganiAdspQrtrGroup PaganiAdspQrtrGroup;
+enum { PaganiAdspQrtrPacketBytes = 1088, PaganiAdspQrtrQueueDepth = 48 };
+typedef struct {
+    uint64_t timestamp;
+    uint32_t connection, length;
+    uint8_t bytes[PaganiAdspQrtrPacketBytes];
+} PaganiAdspQrtrPacket;
+PaganiAdspQrtrGroup *pagani_adsp_qrtr_group_open(uint32_t service, uint32_t instance, unsigned connections,
+                                               uint64_t (*timestamp)(void), void (*signal)(void *), void *context);
+/* Return the current up/down state. Packet length is zero if the inbox is empty.
+ * The snapshot and dequeued packet always describe the same service generation. */
+int pagani_adsp_qrtr_group_poll(PaganiAdspQrtrGroup *group, PaganiAdspQrtrServer *server, PaganiAdspQrtrPacket *packet);
+int pagani_adsp_qrtr_group_send(PaganiAdspQrtrGroup *group, unsigned conn, uint32_t generation, uint32_t node,
+                                uint32_t port, const uint8_t *data, uint32_t length);
+void pagani_adsp_qrtr_group_close(PaganiAdspQrtrGroup *group);
 
 #ifdef PAGANI_ADSP_WEAK_DEFAULTS
 __attribute__((weak)) PaganiAdspChannel *pagani_adsp_channel(const char *name, uint32_t intent_size, uint32_t intent_count,

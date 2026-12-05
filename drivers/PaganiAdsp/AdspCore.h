@@ -200,6 +200,8 @@ uint32_t pagani_adsp_core_idle_ms(PaganiAdspCore *c);
 
 PaganiAdspChannel *pagani_adsp_core_channel(PaganiAdspCore *c, const PaganiAdspChannelConfig *config, const PaganiAdspClient *client,
                                             void *context);
+/* Enqueue with the registry lock held. Caller wakes the DSP after unlocking. */
+int pagani_adsp_core_enqueue_locked(PaganiAdspCore *c, PaganiAdspChannel *ch, const void *data, uint32_t length);
 int pagani_adsp_core_send(PaganiAdspCore *c, PaganiAdspChannel *channel, const void *data, uint32_t length);
 void pagani_adsp_core_status(PaganiAdspCore *c, PaganiAdspStatus *out);
 

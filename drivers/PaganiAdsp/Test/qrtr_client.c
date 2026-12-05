@@ -96,7 +96,8 @@ static void dsp_control(uint32_t command, uint32_t a, uint32_t b, uint32_t c, ui
 }
 static void dsp_data(uint32_t from, uint32_t to, uint32_t confirm, const uint8_t *data, uint32_t size)
 {
-    uint8_t p[600];
+    uint8_t p[32 + PaganiAdspQrtrPacketBytes + 4];
+    CHECK(size <= PaganiAdspQrtrPacketBytes + 1);
     const uint32_t n = make(p, QCOM_QRTR_DATA, 5, from, confirm, 1, to, data, size);
     ipcrtr->client.receive(ipcrtr->context, p, n);
 }
@@ -199,6 +200,81 @@ static void off_before_init(void)
     CHECK(pagani_adsp_qrtr_send(0, 5, 1, "x", 1) == PaganiAdspOff);
     CHECK(pagani_adsp_qrtr_server(0, &s) == 0 && pagani_adsp_qrtr_lookup(0x190, PAGANI_ADSP_QRTR_ANY, &s) == 0);
     pagani_adsp_qrtr_close(0);
+}
+
+static uint64_t packet_clock(void)
+{
+    static uint64_t ticks;
+    CHECK(lock_depth == 1);
+    return ++ticks;
+}
+static void group_signal(void *arg)
+{
+    CHECK(lock_depth == 1);
+    ++*(unsigned *)arg;
+}
+
+static void group_inbox(void)
+{
+    unsigned signals = 0;
+    const size_t initial_alloc = allocated;
+    PaganiAdspQrtrServer server;
+    PaganiAdspQrtrPacket packet;
+    Packet sent[32];
+    uint32_t local[4];
+    uint8_t data[PaganiAdspQrtrPacketBytes + 1] = {7};
+    /* One previously opened port occupies a slot. A partial open releases every reservation. */
+    CHECK(!pagani_adsp_qrtr_group_open(400, 1, PAGANI_ADSP_QRTR_PORTS, packet_clock, group_signal, &signals));
+    CHECK(allocated == initial_alloc);
+    PaganiAdspQrtrGroup *group = pagani_adsp_qrtr_group_open(400, 1, 4, packet_clock, group_signal, &signals);
+    CHECK(group && !pagani_adsp_qrtr_group_poll(group, &server, &packet) && !packet.length);
+    link(1);
+    dsp_control(QCOM_QRTR_HELLO, 0, 0, 0, 0);
+    drain(sent, 32);
+    dsp_control(QCOM_QRTR_NEW_SERVER, 400, 1, 5, 30);
+    CHECK(signals == 1 && pagani_adsp_qrtr_group_poll(group, &server, &packet) && !packet.length);
+    uint32_t initial = server.generation;
+    CHECK(server.node == 5 && server.port == 30 && server.instance == 1);
+    dsp_control(QCOM_QRTR_NEW_SERVER, 400, 1, 5, 30);
+    CHECK(signals == 1);
+    for (unsigned i = 0; i < 4; ++i) {
+        CHECK(!pagani_adsp_qrtr_group_send(group, i, initial, 5, 30, data, 1));
+        CHECK(drain(sent, 32) == 1);
+        local[i] = rd32(sent[0].bytes + 12);
+        for (unsigned j = 0; j < i; ++j) CHECK(local[i] != local[j]);
+    }
+    CHECK(pagani_adsp_qrtr_group_send(group, 4, initial, 5, 30, data, 1) == PaganiAdspArgument);
+    CHECK(pagani_adsp_qrtr_group_send(group, 0, initial, 5, 31, data, 1) == PaganiAdspDown);
+    CHECK(pagani_adsp_qrtr_group_send(group, 0, initial, 5, 30, data, 481) == PaganiAdspTooBig);
+    const uint32_t unrouted = core.qrtr.router.rx_unrouted;
+    dsp_data(31, local[0], 0, data, 1);
+    dsp_data(30, local[0], 0, data, sizeof data);
+    for (unsigned i = 0; i <= PaganiAdspQrtrQueueDepth; ++i) {
+        data[0] = (uint8_t)i;
+        dsp_data(30, local[i % 4], 0, data, PaganiAdspQrtrPacketBytes);
+    }
+    CHECK(core.qrtr.router.rx_unrouted == unrouted + 3);
+    uint64_t previous = 0;
+    for (unsigned i = 0; i < PaganiAdspQrtrQueueDepth; ++i) {
+        CHECK(pagani_adsp_qrtr_group_poll(group, &server, &packet) && server.generation == initial);
+        CHECK(packet.connection == i % 4 && packet.timestamp > previous);
+        CHECK(packet.length == PaganiAdspQrtrPacketBytes && packet.bytes[0] == i);
+        previous = packet.timestamp;
+    }
+    dsp_data(30, local[2], 0, data, 1);
+    dsp_control(QCOM_QRTR_DEL_SERVER, 400, 1, 5, 30);
+    dsp_control(QCOM_QRTR_NEW_SERVER, 400, 1, 5, 30);
+    CHECK(pagani_adsp_qrtr_group_poll(group, &server, &packet) && server.generation != initial && !packet.length);
+    CHECK(pagani_adsp_qrtr_group_send(group, 0, initial, 5, 30, data, 1) == PaganiAdspDown);
+    CHECK(drain(sent, 32) == 0);
+    dsp_data(30, local[1], 0, data, 1);
+    CHECK(pagani_adsp_qrtr_group_poll(group, &server, &packet) && packet.length == 1 && packet.connection == 1);
+    pagani_adsp_qrtr_group_close(group);
+    CHECK(drain(sent, 32) == 4 && allocated == initial_alloc);
+    unsigned closed = signals;
+    dsp_data(30, local[1], 0, data, 1);
+    dsp_control(QCOM_QRTR_DEL_SERVER, 400, 1, 5, 30);
+    CHECK(signals == closed);
 }
 
 int main(void)
@@ -416,6 +492,7 @@ int main(void)
     CHECK(pagani_adsp_qrtr_lookup(0x99, PAGANI_ADSP_QRTR_ANY, &s) == 0);
     PaganiAdspQrtrPort *fresh = pagani_adsp_qrtr_open(&(PaganiAdspQrtrConfig){0x190, PAGANI_ADSP_QRTR_ANY, 0, 0}, &client_ops, &sns);
     CHECK(fresh && pagani_adsp_qrtr_port_number(fresh) == 0x4000);
+    group_inbox();
     for (uint32_t i = 0; i < core.channel_count; ++i) {
         op_free(0, core.channel[i].storage, (size_t)core.channel[i].intent_size * core.channel[i].intent_count);
         op_free(0, core.channel[i].queue, (size_t)core.channel[i].depth * (4u + core.channel[i].max_message));

@@ -3,6 +3,9 @@
 # Copyright (c) 2026, UniXNU contributors. All rights reserved.
 """Build build/pagani-adsp/libPaganiAdsp.a (the OnePlus 13T ADSP bring-up) with the actual XNU compile records of a UniXNU tree.
 
+The Darwin 24 recipe (--darwin24) builds a standalone arm64e archive with its three SM8750 power sources
+and verifies the native storage and interrupt imports. The legacy Darwin 23 recipe follows.
+
 Run by the UniXNU kernel step as the PaganiAdsp component recipe ("{component}/scripts/build-pagani-adsp.py", cwd = the tree), after
 the Adreno830 component: PaganiAdsp calls the SM8750 platform layer that libAdreno830.a carries (Sm8750Scm, Sm8750AossQmp,
 Sm8750Rpmh) and does not compile it again. With --append-to ARCHIVE (the device's recipe passes build/adreno830/libAdreno830.a) the
@@ -36,7 +39,9 @@ WARNINGS = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-de
             '-Wno-shorten-64-to-32']
 REQUIRED = ['_pagani_adsp_start', '_pagani_adsp_channel', '_pagani_adsp_channel_config', '_pagani_adsp_send',
             '_pagani_adsp_channel_up', '_pagani_adsp_status', '_pagani_adsp_qrtr_open', '_pagani_adsp_qrtr_port_number',
-            '_pagani_adsp_qrtr_server', '_pagani_adsp_qrtr_lookup', '_pagani_adsp_qrtr_send', '_pagani_adsp_qrtr_close']
+            '_pagani_adsp_qrtr_server', '_pagani_adsp_qrtr_lookup', '_pagani_adsp_qrtr_send', '_pagani_adsp_qrtr_close',
+            '_pagani_adsp_qrtr_group_open', '_pagani_adsp_qrtr_group_poll', '_pagani_adsp_qrtr_group_send',
+            '_pagani_adsp_qrtr_group_close']
 # Defaults for providers a kernel may lack (BootProgress, NativeUfs before the partition access, PaganiArmCpu) and the shared lock
 # words (AdspPlatform.h): weak, so the real ones or the other users' copies win.
 WEAK = ['_boot_progress_trace', '_native_ufs_part_find', '_native_ufs_part_read', '_native_ufs_part_status', '_armcpu_spi_attach',

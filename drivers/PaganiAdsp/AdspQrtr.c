@@ -45,12 +45,23 @@ static int send(void *context, const uint8_t *packet, uint32_t length)
 /* ---- the kernel clients' registry ---- */
 struct PaganiAdspQrtrPort {
     uint32_t used, number;                       /* registry lock */
+    PaganiAdspQrtrGroup *group;
+    unsigned connection;
     PaganiAdspQrtrConfig config;
     PaganiAdspQrtrClient client;
     void *context;
     uint32_t has_server, node, port, instance;   /* registry lock: the server followed */
     uint32_t generation;                         /* registry lock: moves on every change of it */
     uint32_t announced;                          /* registry lock: our NEW_SERVER went out since the DSP's last hello */
+};
+
+struct PaganiAdspQrtrGroup {
+    PaganiAdspQrtrPort *ports[PAGANI_ADSP_QRTR_PORTS];
+    unsigned connections, head, count;
+    uint64_t (*timestamp)(void);
+    void (*signal)(void *);
+    void *context;
+    PaganiAdspQrtrPacket packets[PaganiAdspQrtrQueueDepth];
 };
 
 /* One registry, of the core initialized last: the kernel has one core (a new one starts with an empty registry). */
@@ -125,6 +136,10 @@ static void servers_changed(void *context, QcomQrtr *q, int up, uint32_t service
             tell[n++] = (Tell){p->client.server, p->context, 1, p->node, p->port, p->instance, p->number};
         }
         p->generation++;
+        if (p->group && !p->connection) {
+            p->group->count = 0;
+            p->group->signal(p->group->context);
+        }
     }
     c->ops->unlock(CTX_OF(c));
     if (followed && gClients.traced < kTracedPorts) {
@@ -154,6 +169,21 @@ static void client_data(void *context, QcomQrtr *q, uint32_t number, uint32_t no
     c->ops->lock(CTX_OF(c));
     for (unsigned k = 0; k < PAGANI_ADSP_QRTR_PORTS; ++k)
         if (gClients.port[k].used && gClients.port[k].number == number) {
+            const struct PaganiAdspQrtrPort *p = &gClients.port[k];
+            PaganiAdspQrtrGroup *group = p->group;
+            if (group && p->has_server && p->node == node && p->port == from && length &&
+                length <= PaganiAdspQrtrPacketBytes && group->count < PaganiAdspQrtrQueueDepth) {
+                PaganiAdspQrtrPacket *packet = &group->packets[(group->head + group->count) % PaganiAdspQrtrQueueDepth];
+                packet->connection = p->connection;
+                packet->timestamp = group->timestamp();
+                packet->length = length;
+                pagani_copy(packet->bytes, data, length);
+                group->count++;
+                group->signal(group->context);
+                c->ops->unlock(CTX_OF(c));
+                __atomic_fetch_add(&gClients.delivered, 1u, __ATOMIC_RELAXED);
+                return;
+            }
             receive = gClients.port[k].client.receive;
             target = gClients.port[k].context;
             break;
@@ -504,4 +534,92 @@ void pagani_adsp_qrtr_close(PaganiAdspQrtrPort *port)
     c->ops->unlock(CTX_OF(c));
     if (server_size) pagani_adsp_core_send(c, c->qrtr.channel, server, server_size);
     if (client_size) pagani_adsp_core_send(c, c->qrtr.channel, client, client_size);
+}
+
+PaganiAdspQrtrGroup *pagani_adsp_qrtr_group_open(uint32_t service, uint32_t instance, unsigned connections,
+                                               uint64_t (*timestamp)(void), void (*signal)(void *), void *context)
+{
+    PaganiAdspCore *c = client_core();
+    if (!c || !service || !connections || connections > PAGANI_ADSP_QRTR_PORTS || !signal || !timestamp) return 0;
+    PaganiAdspQrtrGroup *g = c->ops->alloc(CTX_OF(c), sizeof *g);
+    if (!g) return 0;
+    g->connections = g->head = g->count = 0;
+    g->timestamp = timestamp;
+    g->signal = signal;
+    g->context = context;
+    const PaganiAdspQrtrConfig config = {service, instance, 0, 0};
+    const PaganiAdspQrtrClient client = {0, 0};
+    for (unsigned i = 0; i < connections; ++i) {
+        g->ports[i] = pagani_adsp_qrtr_open(&config, &client, 0);
+        if (!g->ports[i]) {
+            pagani_adsp_qrtr_group_close(g);
+            return 0;
+        }
+        g->connections++;
+    }
+    c->ops->lock(CTX_OF(c));
+    for (unsigned i = 0; i < connections; ++i) {
+        g->ports[i]->connection = i;
+        g->ports[i]->group = g;
+    }
+    c->ops->unlock(CTX_OF(c));
+    return g;
+}
+
+int pagani_adsp_qrtr_group_poll(PaganiAdspQrtrGroup *g, PaganiAdspQrtrServer *server, PaganiAdspQrtrPacket *packet)
+{
+    PaganiAdspCore *c = client_core();
+    if (!server || !packet) return 0;
+    pagani_zero(server, sizeof *server);
+    packet->length = 0;
+    if (!c || !g) return 0;
+    c->ops->lock(CTX_OF(c));
+    const PaganiAdspQrtrPort *first = g->ports[0];
+    const int up = first->has_server != 0;
+    server->generation = first->generation;
+    if (up) {
+        server->node = first->node;
+        server->port = first->port;
+        server->instance = first->instance;
+        if (g->count) {
+            const PaganiAdspQrtrPacket *next = &g->packets[g->head];
+            packet->timestamp = next->timestamp;
+            packet->connection = next->connection;
+            packet->length = next->length;
+            pagani_copy(packet->bytes, next->bytes, next->length);
+            g->head = (g->head + 1) % PaganiAdspQrtrQueueDepth;
+            g->count--;
+        }
+    }
+    c->ops->unlock(CTX_OF(c));
+    return up;
+}
+
+int pagani_adsp_qrtr_group_send(PaganiAdspQrtrGroup *g, unsigned conn, uint32_t generation, uint32_t node,
+                                uint32_t port, const uint8_t *data, uint32_t length)
+{
+    PaganiAdspCore *c = client_core();
+    uint8_t frame[kMaxMessage];
+    if (!c || !g || conn >= g->connections || !data || !length) return PaganiAdspArgument;
+    if (length > PAGANI_ADSP_QRTR_MAX_DATA) return PaganiAdspTooBig;
+    c->ops->lock(CTX_OF(c));
+    const PaganiAdspQrtrPort *first = g->ports[0];
+    int rc = PaganiAdspDown;
+    if (first->has_server && first->generation == generation && first->node == node && first->port == port && c->qrtr.channel) {
+        const uint32_t n = qcom_qrtr_frame(frame, sizeof frame, QCOM_QRTR_DATA, kLocalNode, g->ports[conn]->number,
+                                           node, port, data, length);
+        rc = n ? pagani_adsp_core_enqueue_locked(c, c->qrtr.channel, frame, n) : PaganiAdspTooBig;
+    }
+    c->ops->unlock(CTX_OF(c));
+    __atomic_fetch_add(rc == PaganiAdspOk ? &gClients.sent : &gClients.refused, 1u, __ATOMIC_RELAXED);
+    if (rc == PaganiAdspOk && c->ops->wake) c->ops->wake(CTX_OF(c));
+    return rc;
+}
+
+void pagani_adsp_qrtr_group_close(PaganiAdspQrtrGroup *g)
+{
+    PaganiAdspCore *c = client_core();
+    if (!c || !g) return;
+    for (unsigned i = 0; i < g->connections; ++i) pagani_adsp_qrtr_close(g->ports[i]);
+    c->ops->free(CTX_OF(c), g, sizeof *g);
 }
