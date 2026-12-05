@@ -221,6 +221,7 @@ volatile uint32_t armcpu_gic_stride = 0, armcpu_gic_typer_probe[2];
 static bool gSmpWanted = false;
 // Secondary nubs never wait for the boot CPU (IOSleep needs the timer that only the boot nub enables): they queue here and
 // the boot nub, or a late secondary once the boot CPU is registered, finishes them.
+// The queue and ready flag share one atomic order so an arriving nub and the boot scan cannot both miss each other.
 static class ArmCpu *volatile gPending[ARMCPU_SMP_SLOTS];
 static volatile uint32_t gBootRegistered = 0;
 static bool gRemoteGic = false; // sheng-smp-gic=1: the boot CPU prepares a new core's redistributor before CPU_ON
@@ -948,8 +949,8 @@ bool ArmCpu::start (IOService *provider)
     cpuName = OSSymbol::withCStringNoCopy ("ARM architectural secondary CPU");
     if (cpuName == nullptr) { return false; }
     retain ();
-    __atomic_store_n (&gPending[logicalId], this, __ATOMIC_RELEASE);
-    if (__atomic_load_n (&gBootRegistered, __ATOMIC_ACQUIRE) != 0) { drainPending (); }
+    __atomic_store_n (&gPending[logicalId], this, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n (&gBootRegistered, __ATOMIC_SEQ_CST) != 0) { drainPending (); }
     return true;
   } else {
     uint64_t bootMpidr;
@@ -996,7 +997,7 @@ bool ArmCpu::start (IOService *provider)
 #if VERSION_MAJOR >= 24
   noteCpuRegistration (logicalId);
 #endif
-  __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
+  __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_SEQ_CST);
   drainPending ();
   cpufreqStart ();
   return true;
@@ -1004,8 +1005,8 @@ bool ArmCpu::start (IOService *provider)
 
 void ArmCpu::drainPending (void)
 {
-  for (unsigned id = 1; id < ARMCPU_SMP_SLOTS; id++) {
-    ArmCpu *cpu = __atomic_exchange_n (&gPending[id], static_cast<ArmCpu *> (nullptr), __ATOMIC_ACQ_REL);
+  for (unsigned id = 0; id < ARMCPU_SMP_SLOTS; id++) {
+    ArmCpu *cpu = __atomic_exchange_n (&gPending[id], static_cast<ArmCpu *> (nullptr), __ATOMIC_SEQ_CST);
     if (cpu != nullptr) { cpu->finishSecondary (); }
   }
 }
