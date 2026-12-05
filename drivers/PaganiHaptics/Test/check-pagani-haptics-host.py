@@ -65,6 +65,7 @@ def check_arguments():
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--tree', type=Path, help='also build the kernel archive with this tree\'s compile records (read only)')
+    parser.add_argument('--darwin24', action='store_true', help='use the iOS 18 kernel ABI with --tree')
     args = parser.parse_args()
     cc = os.environ.get('CC', 'cc')
     with tempfile.TemporaryDirectory() as tmp:
@@ -79,14 +80,14 @@ def main():
             print(out.splitlines()[-1] if out else f'{test}: no output')
         check_arguments()
         run([cc, *SANITIZE, '-c', str(SOURCE / 'HapticsIos.c'), '-o', str(tmp / 'ios-plan.o')])
-        run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-O1', '-g', '-fsanitize=address,undefined',
+        run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-O1', '-g', '-fsanitize=address,undefined',
              '-fno-sanitize-recover=all', '-I', str(HERE / 'iosstubs'), '-I', str(SOURCE), str(HERE / 'ios.cpp'), str(tmp / 'ios-plan.o'),
-             '-o', str(tmp / 'ios')])
+             *([] if sys.platform == 'darwin' else ['-lcrypto']), '-o', str(tmp / 'ios')])
         out = run([str(tmp / 'ios'), *([str(MG_KEYS)] if MG_KEYS.is_file() else [])]).strip()
         print(out.splitlines()[-1] if out else 'ios: no output')
         if args.tree:
             out = run([sys.executable, str(SOURCE / 'scripts/build-pagani-haptics.py'), '--tree', str(args.tree), '--out',
-                       str(tmp / 'kernel')])
+                       str(tmp / 'kernel'), *(['--darwin24'] if args.darwin24 else [])])
             print(out.strip())
     print('PASS PaganiHaptics host checks')
 

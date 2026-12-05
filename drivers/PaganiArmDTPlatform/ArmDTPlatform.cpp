@@ -29,6 +29,9 @@
 
 #include "PlatformHalt.h"
 #include "PlatformRtc.h"
+#if defined(XNU_PAGANI_HAPTICS) && XNU_PAGANI_HAPTICS
+#include "PaganiHaptics.h"
+#endif
 
 // Observation counters describe actual published nubs, not started drivers.
 extern "C" {
@@ -415,6 +418,9 @@ bool ArmDTPlatform::start (IOService *provider)
       thread_deallocate (thread);
     }
   }
+#if defined(XNU_PAGANI_HAPTICS) && XNU_PAGANI_HAPTICS
+  pagani_haptics_start ();
+#endif
   return true;
 }
 

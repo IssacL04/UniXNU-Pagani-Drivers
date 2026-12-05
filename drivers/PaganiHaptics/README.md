@@ -99,9 +99,9 @@ defines `PAGANI_HAPTICS_WEAK_DEFAULTS` in one file.
 ## Build and tests
 
 ```sh
-python3 Test/check-pagani-haptics-host.py [--tree TREE]
+python3 Test/check-pagani-haptics-host.py [--tree TREE [--darwin24]]
 python3 Test/mutate-pagani-haptics.py          # 37 mutants of the safety rules, each must fail a test
-python3 scripts/build-pagani-haptics.py --tree TREE [--out DIR] [--append-to TREE/build/adreno830/libAdreno830.a]
+python3 scripts/build-pagani-haptics.py --tree TREE [--out DIR] [--append-to TREE/build/adreno830/libAdreno830.a | --darwin24]
 ```
 
 Host checks: `Test/spmi.c` (9047 checks) runs the SPMI layer against a model of the arbiter v7; `Test/core.c` (91832 checks) runs the
@@ -112,7 +112,12 @@ overflow, 4-byte writes until the 1-byte tail, drain, abort, underrun, samples f
 the length cap and the budget; faults (failure, timeout, short circuit, auto-resonance fault, owner change, HPWR timeout, boost in use).
 Host checks do not establish that the actuator moves.
 
-## Integration (not done; drafts in `integration/`)
+On Darwin 24, the platform expert calls `pagani_haptics_start` after its parent starts. The kernel links
+`libPaganiHaptics.a` directly. The standalone recipe checks the arm64e kernel subtype, iOS 18
+deployment target, absence of static initializers, and the imports of the five objects. Linux host tests
+use libcrypto for the test model’s MobileGestalt key digests.
+
+## Legacy Stage7Probe integration
 
 1. Copy this directory to `UniXNU-Pagani-Drivers/drivers/PaganiHaptics`; move the board values to the device repository's
    `package/PaganiPeripherals.h` (`integration/PaganiPeripherals.h.snippet`).

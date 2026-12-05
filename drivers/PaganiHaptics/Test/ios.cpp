@@ -15,9 +15,13 @@
 #include <fstream>
 #include <functional>
 #include <sstream>
+#ifdef __APPLE__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #include <CommonCrypto/CommonDigest.h>
+#else
+#include <openssl/evp.h>
+#endif
 #include "../PaganiHapticsIos.cpp"
 
 static unsigned checks;
@@ -98,8 +102,13 @@ static void boot(bool product = true, bool haptics_there = false)
 static std::string obfuscated(const std::string &name)
 {
     const std::string text = "MGCopyAnswer" + name;
-    unsigned char md5[CC_MD5_DIGEST_LENGTH];
-    CC_MD5(text.data(), (CC_LONG)text.size(), md5);
+    unsigned char md5[16];
+#ifdef __APPLE__
+    CHECK(CC_MD5(text.data(), (CC_LONG)text.size(), md5) != nullptr);
+#else
+    unsigned int size = 0;
+    CHECK(EVP_Digest(text.data(), text.size(), md5, &size, EVP_md5(), nullptr) == 1 && size == sizeof(md5));
+#endif
     static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
     for (int i = 0; i < 16; i += 3) {
@@ -337,4 +346,6 @@ int main(int argc, char **argv)
            argc > 1 ? ", haptics-keys.tsv" : "");
     return 0;
 }
+#ifdef __APPLE__
 #pragma clang diagnostic pop
+#endif
