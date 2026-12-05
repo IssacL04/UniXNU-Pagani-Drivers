@@ -9,6 +9,22 @@ domain (`msm/adsp/sensor_pd`, Qualcomm's sensor hub): nothing is reachable from 
 
 Default off. Nothing here has met the hardware yet: all of it is host-tested only.
 
+## Darwin 24 motion reports
+
+For 22H384 the board HID build compiles the portable SSC manager and
+`PaganiMotionDevice` into `libPaganiMotion.a`. Set `XNU_PAGANI_MOTION=1` to
+include the archive and the board's IOHIDEventDriver matching rule in the
+native kernel link. Each discovered accelerometer, gyroscope or compass can
+publish a separate IOHIDDevice. Feature report 1 carries the report interval in
+microseconds. Input report 2 carries X, Y and Z in g, rad/s or µT respectively.
+The HID physical range is ±16384 in those units.
+
+The QRTR provider must attach and start each device on discovery, wake the SSC
+manager to read its latest interval, supply a timestamp in the Mach clock
+domain for each sample, and terminate the device when the service disappears.
+22H384 still needs this provider and hardware validation. The boot arguments
+below apply to the 21H461 driver.
+
 ## Boot arguments
 
 `pagani-sensors=N`, a mode plus flags, read once by `pagani_sensors_start`:
