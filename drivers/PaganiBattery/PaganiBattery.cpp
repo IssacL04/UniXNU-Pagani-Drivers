@@ -582,13 +582,14 @@ bool pagani_battery_start_service(IOService *service)
 static bool startBattery()
 #endif
 {
-    const unsigned adsp = argument("pagani-adsp", 0);
     const unsigned mode = pagani_battery_mode(argument("pagani-battery", 0));
     if (!mode || __atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL)) return false;
     gMode = mode;
     pagani_battery_status[0] = 1;
     gConfig.use_gauge = argument("pagani-battery-gauge", 1) != 0;
-    gConfig.use_adsp = adsp == 1 && argument("pagani-battery-adsp", 1) != 0;
+#ifndef PAGANI_BATTERY_NO_ADSP
+    gConfig.use_adsp = argument("pagani-adsp", 0) == 1 && argument("pagani-battery-adsp", 1) != 0;
+#endif
     gConfig.charge = argument("pagani-battery-charge", 0);
     gConfig.fcc_ma = argument("pagani-battery-fcc-ma", 2000);
     gConfig.sdp_ma = argument("pagani-battery-sdp-ma", 900);
