@@ -158,7 +158,7 @@ static void touchDelivery() {
     assert(delivery.previous.contact[7].active);
     delivery.fail=false;assert(delivery.flushTouch());
     const auto &up=delivery.reports.back();
-    assert(up[1]==2 && up[2]==7 && up[3]==(2000&255) && up[4]==(2000>>8));
+    assert(up[1]==6 && up[2]==7 && up[3]==(2000&255) && up[4]==(2000>>8));
     assert(!delivery.previous.contact[7].active);
     assert(delivery.retryTouchRead(-71) && delivery.retryTouchRead(-5));
     assert(!delivery.retryTouchRead(1) && delivery.touchReadErrors==0);
@@ -440,16 +440,16 @@ static void touch() {
     assert(frame.contact[2].active && frame.contact[2].x==16383 && frame.contact[2].y==16284);
     assert(frame.contact[7].active && frame.contact[7].x==32767 && !frame.contact[9].active);
     uint8_t report[62];s3910_hid_report(&frame,&old,report);
-    assert(report[0]==3 && report[61]==2 && report[1]==3 && report[2]==2 && report[8]==7);
+    assert(report[0]==3 && report[61]==2 && report[1]==7 && report[2]==2 && report[8]==7);
     old=frame;frame={};frame.contact[0]={1,2,1};s3910_hid_report(&frame,&old,report);
-    assert(report[61]==3 && report[1]==3 && report[7]==2 && report[13]==2); // Two explicit releases plus new contact.
+    assert(report[61]==3 && report[1]==7 && report[7]==6 && report[13]==6); // Two explicit releases plus new contact.
     const uint8_t duplicate[]={2,0,1,0,0,0,0,0,1,0,0,0,0};
     assert(s3910_decode(duplicate,sizeof duplicate,10,10,&frame)==-71);
     assert(s3910_decode(sample,sizeof sample-1,19456,42240,&frame)==-71);
     const uint8_t outOfRange[]={1,10,1,0,0,0,0};assert(s3910_decode(outOfRange,7,10,10,&frame)==-71);
     for (unsigned n=0;n<10;++n) old.contact[n]={10,20,1};
     frame={};s3910_hid_report(&frame,&old,report);assert(report[61]==10);
-    for (unsigned n=0;n<10;++n) assert(report[1+6*n]==2 && report[2+6*n]==n);
+    for (unsigned n=0;n<10;++n) assert(report[1+6*n]==6 && report[2+6*n]==n);
     bus.message(0x10,std::vector<uint8_t>(24));assert(s3910_poll(&d,&frame)==-104 && !d.ready);
 }
 // Report 2 field map from the descriptor: bit -> (page<<16|usage), 0 for padding.

@@ -90,7 +90,7 @@ static uint16_t logical(double px,double size) {return (uint16_t)std::lround(px*
 // One synthetic report: a single contact, PAGANI_SCRIPT_CONTACT, tip and confidence while down, confidence alone at the lift.
 static void checkReport(const Sent &f) {
     assert(f.report[0]==3 && f.report[61]==1 && f.report[2]==PAGANI_SCRIPT_CONTACT);
-    assert(f.report[1]==(f.down?3:2));
+    assert(f.report[1]==(f.down?7:6));
     assert((f.report[3]|f.report[4]<<8)==f.x && (f.report[5]|f.report[6]<<8)==f.y);
 }
 // IOHIDEventDriver's IOFixed position of a logical value (0..32767 over 0..1.0).

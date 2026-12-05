@@ -109,7 +109,7 @@ static void exercise(Device &device, Response response, unsigned version) {
     for (unsigned id = 0; id < 10; ++id) {
         const auto down = sink.reports[0].data() + 1 + id * 6;
         const auto up = sink.reports[1].data() + 1 + id * 6;
-        assert(down[0] == 3 && up[0] == 2 && down[1] == id && !memcmp(down + 1, up + 1, 5));
+        assert(down[0] == 7 && up[0] == 6 && down[1] == id && !memcmp(down + 1, up + 1, 5));
         assert((down[2] | down[3] << 8) == static_cast<int>((20 + id) * 32767 / 0x4c00));
     }
     assert(sink.reports[0][61] == 10 && sink.reports[1][61] == 10);

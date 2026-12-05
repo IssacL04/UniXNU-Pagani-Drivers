@@ -262,7 +262,10 @@ void s3910_hid_report(const struct s3910_frame *frame,const struct s3910_frame *
         if (!c->active && !previous->contact[id].active) continue;
         const struct s3910_contact *position=c->active?c:&previous->contact[id];
         uint8_t *r=report+1+6*count++;
-        r[0]=c->active?3:2; r[1]=(uint8_t)id;
+        // Tip Switch, Confidence and Data Valid. Empty collections stay invalid
+        // even when their zero-filled contact ID equals a live finger's ID.
+        r[0]=c->active ? 0x07 : 0x06;
+        r[1]=(uint8_t)id;
         r[2]=(uint8_t)position->x; r[3]=(uint8_t)(position->x>>8);
         r[4]=(uint8_t)position->y; r[5]=(uint8_t)(position->y>>8);
     }
