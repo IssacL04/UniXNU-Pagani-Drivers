@@ -11,7 +11,7 @@ struct RootWindow {
 
 struct RootLayout {
   uint64_t userdataFirst, userdataLast;   // 4096-byte LBAs on LUN 0
-  uint64_t imageBytes;                    // size of the flashed root image from the manifest (0 when none)
+  uint64_t imageBytes;                    // partition-relative end of the validated root image
   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
   uint32_t windows;
@@ -55,9 +55,9 @@ static bool rootEntryUsed (const uint8_t *entry)
 }
 
 // Find the exact selected name in LUN 0's primary GPT (4096-byte sectors), then read the
-// manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
+// manifest in the selected partition-relative window. All reads are bounded by the GPT.
 static bool findRootLayout (RootLayout *layout, const char **why, const char *wanted = "userdata",
-                            uint64_t lastLba = UINT32_MAX)
+                            uint64_t lastLba = UINT32_MAX, uint32_t baseMiB = 0, uint32_t limitMiB = 0)
 {
   gRootDiagnostic.stage = "GPT header";
   bzero (layout, sizeof (*layout));
@@ -149,9 +149,15 @@ static bool findRootLayout (RootLayout *layout, const char **why, const char *wa
   gRootDiagnostic.first = layout->userdataFirst;
   gRootDiagnostic.last = layout->userdataLast;
   gRootDiagnostic.stage = "root manifest";
-  // First block of the partition: manifest if the root image was flashed, ext4 otherwise.
-  if (hostRead4k (0, layout->userdataFirst, 1, gScratch) != kIOReturnSuccess) {
-    *why = "root partition first block read";
+  const uint64_t partitionBytes = (layout->userdataLast - layout->userdataFirst + 1) * 4096ULL;
+  const uint64_t base = uint64_t (baseMiB) << 20;
+  const uint64_t limit = limitMiB ? uint64_t (limitMiB) << 20 : partitionBytes;
+  if ((base && !limitMiB) || base >= limit || limit > partitionBytes) {
+    *why = "root image window outside partition";
+    return false;
+  }
+  if (hostRead4k (0, layout->userdataFirst + base / 4096, 1, gScratch) != kIOReturnSuccess) {
+    *why = "root manifest block read";
     return false;
   }
   layout->magic0 = le32 (gScratch);
@@ -171,9 +177,8 @@ static bool findRootLayout (RootLayout *layout, const char **why, const char *wa
       SHA256_Final (digest, &context);
       layout->manifestStatus = 3;
       if (memcmp (digest, gScratch + 4064, 32) == 0) {
-        uint64_t partitionBytes = (layout->userdataLast - layout->userdataFirst + 1) * 4096ULL;
         layout->manifestStatus = 4;
-        bool bounds = imageBytes >= 4096 && !(imageBytes & 4095) && imageBytes <= partitionBytes;
+        bool bounds = imageBytes >= 4096 && !(imageBytes & 4095) && imageBytes <= limit - base;
         for (uint32_t index = 0; index < n && bounds; index++) {
           const uint8_t *entry = gScratch + 24 + 128 * index;
           uint64_t offset = le64 (entry + 32), size = le64 (entry + 40);
@@ -209,8 +214,9 @@ static bool findRootLayout (RootLayout *layout, const char **why, const char *wa
           memcpy (layout->window[index].sha256, entry + 56, 32);
         }
         if (bounds) {
+          for (uint32_t i = 0; i < n; ++i) layout->window[i].offset += base;
           layout->windows = n;
-          layout->imageBytes = imageBytes;
+          layout->imageBytes = base + imageBytes;
           layout->manifestStatus = 0;
         }
       }

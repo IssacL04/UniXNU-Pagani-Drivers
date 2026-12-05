@@ -57,6 +57,27 @@ int main(int argc,char **argv) {
   assert(rootCrc32(reinterpret_cast<const uint8_t *>("123456789"),9)==0xcbf43926);
   expect([]{},true,0);
   {
+    fixture();
+    constexpr uint64_t first = 44928768, last = 61705983, base = 10240ULL << 20;
+    put64(entries + 32, first); put64(entries + 40, last);
+    put64(header + 32, last + 5); put64(header + 48, last);
+    userdata = first + base / 4096; // the mock accepts a manifest read only at this LBA
+    checksums();
+    RootLayout layout; const char *why = nullptr;
+    assert(findRootLayout(&layout, &why, "userdata", last + 5, 10240, 26624));
+    assert(reads == 3);
+    assert(layout.manifestStatus == 0 && layout.windows == 2 && layout.userdataFirst == first);
+    assert(layout.imageBytes == base + 65536);
+    assert(layout.window[0].offset == base + 4096 && layout.window[1].offset == base + 20480);
+    assert(!findRootLayout(&layout, &why, "userdata", last + 5, 10240, 0));
+    assert(!findRootLayout(&layout, &why, "userdata", last + 5, 10240, 10240));
+    assert(!findRootLayout(&layout, &why, "userdata", last + 5, 10240, 65537));
+    assert(reads == 9); // bad windows read only the GPT header and entries
+    put64(manifest + 16, (16384ULL << 20) + 4096); checksums();
+    assert(findRootLayout(&layout, &why, "userdata", last + 5, 10240, 26624));
+    assert(layout.manifestStatus == 4 && layout.windows == 0);
+  }
+  {
     fixture(); RootLayout layout; const char *why=nullptr;
     // Selecting unixnu must never fall back to Android userdata.
     assert(!findRootLayout(&layout,&why,"unixnu"));

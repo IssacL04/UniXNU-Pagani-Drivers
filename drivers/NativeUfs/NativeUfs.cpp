@@ -1077,6 +1077,14 @@ static uint32_t be32w (const uint8_t *at)
 }
 
 #include "RootLayout.h"
+
+static bool readSelectedRootLayout (RootLayout *layout, const char **why)
+{
+  uint32_t baseMiB = 0, limitMiB = 0;
+  PE_parse_boot_argn ("pagani-root-base-mib", &baseMiB, sizeof (baseMiB));
+  PE_parse_boot_argn ("pagani-root-limit-mib", &limitMiB, sizeof (limitMiB));
+  return findRootLayout (layout, why, UFS_ROOT_PARTITION, gRootLunLast, baseMiB, limitMiB);
+}
 #include "RootWindowRead.h"
 #include "RootPublication.h"
 
@@ -1788,7 +1796,7 @@ bool NativeUfs::start (IOService *provider)
     const char *why = "";
     if (!hostBringUp (&why)) rootDiagnosticFailure (why);
     RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
-    if (!layout || !findRootLayout (layout, &why, UFS_ROOT_PARTITION, gRootLunLast)) {
+    if (!layout || !readSelectedRootLayout (layout, &why)) {
       panic ("NATIVE_UFS root check: %s", why);
     }
     panic ("NATIVE_UFS root check\n"
@@ -1807,7 +1815,7 @@ bool NativeUfs::start (IOService *provider)
       panic ("NATIVE_UFS root windows: bring-up failed: %s", why);
     }
     RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
-    if (!layout || !findRootLayout (layout, &why, UFS_ROOT_PARTITION, gRootLunLast)) {
+    if (!layout || !readSelectedRootLayout (layout, &why)) {
       panic ("NATIVE_UFS root windows: %s", why);
     }
     uint32_t sig[4][2] = {};
@@ -1887,7 +1895,7 @@ bool NativeUfs::startRoot (IOService *provider)
   }
   native_ufs_root_step = 2;
   RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
-  if (!layout || !findRootLayout (layout, &why, UFS_ROOT_PARTITION, gRootLunLast)) {
+  if (!layout || !readSelectedRootLayout (layout, &why)) {
     rootDiagnosticFailure (layout ? why : "root layout allocation failed");
     IOLog ("NativeUfs: root layout failed: %s\n", why);
     if (layout) IOFree (layout, sizeof (RootLayout));
