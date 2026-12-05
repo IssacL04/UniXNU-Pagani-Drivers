@@ -686,10 +686,9 @@ static void testRandom ()
 
 // Eight CPU threads entering and leaving idle while a log thread reads; cl5 starts failing on CPU 7 halfway through.
 static std::atomic<uint64_t> gSuspendCalls {0}, gCl5Calls {0}, gCl5AfterOff {0};
-static std::atomic<bool> gFailCl5 {false};
 static Control gShared;
 static thread_local uint64_t tNow = 0;
-static thread_local unsigned tCpu = 0;
+static thread_local bool tFailCl5 = false;
 
 static int64_t threadCall (void *, uint64_t function, uint64_t a, uint64_t, uint64_t)
 {
@@ -699,7 +698,7 @@ static int64_t threadCall (void *, uint64_t function, uint64_t a, uint64_t, uint
   if (a == 0x1000054) {
     gCl5Calls++;
     if (!usable (&gShared, kCl5)) { gCl5AfterOff++; }
-    if (gFailCl5 && tCpu == 7) { tNow += 3; return kDenied; }
+    if (tFailCl5) { tNow += 3; return kDenied; }
   }
   tNow += a == 0x4 ? 15000 : 250000;
   return kSuccess;
@@ -734,11 +733,10 @@ static void testThreads ()
   std::vector<std::thread> cpus;
   for (unsigned cpu = 0; cpu < kCpus; cpu++) {
     cpus.emplace_back ([cpu, &io, &done] {
-      tCpu = cpu;
       tNow = 1000;
       std::mt19937 random (cpu);
       for (unsigned i = 0; i < 40000; i++) {
-        if (cpu == 0 && i == 20000) { gFailCl5 = true; }
+        if (cpu == 7 && i == 20000) { tFailCl5 = true; }
         const uint64_t left = random () % 2 ? 300000 : 20000;
         const uint64_t entered = tNow;
         if (enterIdle (&gShared, io, kAff[cpu], 1, tNow + left, tNow) < 0) { tNow = entered + left; }   // XNU's WFI: the timer

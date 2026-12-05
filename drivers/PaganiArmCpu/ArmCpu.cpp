@@ -4,6 +4,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSymbol.h>
+#include <libkern/version.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
@@ -19,7 +20,9 @@ extern "C" void rtclock_intr (unsigned int);
 // Kernel-internal entries used for secondary CPU startup (Darwin 23 osfmk).
 extern "C" vm_offset_t ml_static_vtop (vm_offset_t);
 extern "C" char LowResetVectorBase[], LowResetVectorEnd[], ResetHandlerData[], const_boot_args[];
+#if VERSION_MAJOR < 24
 extern "C" kern_return_t processor_start (processor_t);
+#endif
 extern "C" kern_return_t kernel_thread_start (void (*) (void *, wait_result_t), void *, thread_t *);
 extern "C" void thread_deallocate (thread_t);
 extern "C" thread_t current_thread (void);
@@ -100,6 +103,7 @@ class ArmCpu : public IOCPU {
   uintptr_t redistBase = 0;
   uint64_t redistSize = 0;
   bool skipGic = false;
+  bool bootInitialized = false;
   bool diagnosePower = false;
   bool secondary = false;
   uint32_t logicalId = 0;
@@ -109,8 +113,10 @@ class ArmCpu : public IOCPU {
   bool finishSecondary (void);
   static void drainPending (void);
   bool prepareGic (void);
+#if VERSION_MAJOR < 24
   void startSecondary (void);
   static void startThread (void *argument, wait_result_t);
+#endif
   void enableGic (void);
   void interrupt (void);
   static void dispatch (void *target, void *, void *, int);
@@ -942,11 +948,7 @@ bool ArmCpu::start (IOService *provider)
   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (physical));
   info.cluster_type = ml_get_boot_cluster_type ();
   info.processor_idle = idleConfigure (skipGic);   // pagani-idle; nullptr (XNU's plain WFI) when off
-  perfmon_interrupt_handler_func pmi = nullptr;
-  kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
-  if (status != KERN_SUCCESS) { panic ("ArmCpu: CPU %u registration failed: %d", logicalId, status); }
   setCPUNumber (info.log_id);
-  armcpu_registered = 1;
   unsigned smp = 0;
   PE_parse_boot_argn ("sheng-smp", &smp, sizeof (smp));
   gSmpWanted = smp != 0;
@@ -965,7 +967,12 @@ bool ArmCpu::start (IOService *provider)
     panic ("ArmCpu: CPU IRQ action registration failed");
   }
   gController = controller;
-  initCPU (true);
+  // Darwin 24 calls initCPU from registration, so install the interrupt action first.
+  perfmon_interrupt_handler_func pmi = nullptr;
+  kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
+  if (status != KERN_SUCCESS) { panic ("ArmCpu: CPU %u registration failed: %d", logicalId, status); }
+  armcpu_registered = 1;
+  if (!bootInitialized) { initCPU (true); }
   idleStart ();   // pagani-idle: probe and self-test on this CPU while the secondaries are still off
   registerService ();
   __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
@@ -995,14 +1002,16 @@ bool ArmCpu::finishSecondary (void)
   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (static_cast<uint32_t> (affinity)));
   info.cluster_type = ml_get_boot_cluster_type ();
   info.processor_idle = idleHook ();   // pagani-idle; nullptr when off
-  perfmon_interrupt_handler_func pmi = nullptr;
-  kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
-  if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }
   setCPUNumber (info.log_id);
   armcpu_smp_step[logicalId] = 2;
   setCPUState (kIOCPUStateUninitalized);
+  perfmon_interrupt_handler_func pmi = nullptr;
+  kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
+  if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }
   registerService ();
+#if VERSION_MAJOR < 24
   startSecondary ();
+#endif
   return true;
 }
 
@@ -1036,6 +1045,7 @@ static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, ui
   return static_cast<int64_t> (x0);
 }
 
+#if VERSION_MAJOR < 24
 void ArmCpu::startThread (void *argument, wait_result_t)
 {
   ArmCpu *self = static_cast<ArmCpu *> (argument);
@@ -1054,6 +1064,7 @@ void ArmCpu::startSecondary (void)
   }
   thread_deallocate (thread);
 }
+#endif
 
 void ArmCpu::initCPU (bool boot)
 {
@@ -1082,16 +1093,19 @@ void ArmCpu::initCPU (bool boot)
     return;
   }
   if (!boot) { panic ("ArmCpu: secondary/resume CPU startup is unsupported"); }
+  if (bootInitialized) { return; }
   if (skipGic) {
     // Explicit A/B hardware diagnostic: do not touch GIC MMIO or enable an
     // interrupt source. CPU registration still happens; the timer is left off.
     setCPUState (kIOCPUStateRunning);
+    bootInitialized = true;
     return;
   }
   enableGic ();
   if (gSpiIpi) { spiIpiConfigure (gDist, logicalId, affinity); }
   enableCPUTimeBase (true);
   setCPUState (kIOCPUStateRunning);
+  bootInitialized = true;
   if (gSelfIpi) { signalCPU (this); }
 }
 
