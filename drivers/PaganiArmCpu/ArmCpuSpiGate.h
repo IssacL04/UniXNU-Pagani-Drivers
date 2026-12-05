@@ -11,16 +11,6 @@
 
 enum ArmCpuSpiGateResult {ArmCpuSpiGateOk, ArmCpuSpiGateNotReady, ArmCpuSpiGateNotAttached, ArmCpuSpiGateTimeout};
 
-// Whether intid has one of the first `used` slots (Slot has a member `id`).
-template <typename Slot>
-static inline bool armCpuSpiAttached (const Slot *slots, uint32_t used, uint32_t intid)
-{
-  for (uint32_t slot = 0; slot < used; slot++) {
-    if (slots[slot].id == intid) { return true; }
-  }
-  return false;
-}
-
 // dist: the mapped distributor (32-bit registers); ready: the GIC is initialized; rwpClear: waits for GICD_CTLR.RWP == 0.
 static inline ArmCpuSpiGateResult armCpuSpiGate (volatile uint32_t *dist, bool ready, bool attached, uint32_t intid, bool enable,
                                                  bool (*rwpClear) (volatile uint32_t *))

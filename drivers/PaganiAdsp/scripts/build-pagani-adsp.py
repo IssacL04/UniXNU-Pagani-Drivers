@@ -33,7 +33,7 @@ C_SOURCES = ['QcomSmem.c', 'QcomSmp2p.c', 'QcomGlink.c', 'QcomQrtr.c', 'QcomMdt.
 CXX_SOURCES = ['PaganiAdsp.cpp']
 POWER_SOURCES = ['Sm8750Scm.c', 'Sm8750AossQmp.c', 'Sm8750Rpmh.c']
 NATIVE_PROVIDERS = ['_native_ufs_part_find', '_native_ufs_part_read', '_native_ufs_part_status',
-                    '_armcpu_spi_attach', '_armcpu_spi_disable']
+                    '_armcpu_spi_resolve', '_armcpu_spi_attach', '_armcpu_spi_disable']
 WARNINGS = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator', '-Wno-reorder-init-list',
             '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier', '-Wno-sign-conversion',
             '-Wno-shorten-64-to-32']

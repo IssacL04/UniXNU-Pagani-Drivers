@@ -11,7 +11,11 @@ On the Darwin 24 IOCPU path, XNU starts each processor inside `ml_processor_regi
 Shared peripheral interrupts for drivers (C exports): `armcpu_spi_attach` (Group 1, priority 0xA0, routed to the boot CPU,
 enabled; the handler runs before the EOI and clears its level source), `armcpu_spi_count`, and `armcpu_spi_disable` /
 `armcpu_spi_enable` (GICD_ICENABLER with RWP / GICD_ISENABLER) for a line the caller attached; the slot stays, so a storm
-guard can switch its line off from the handler and a recovery on again. Host test of the gate: `Test/spi-gate.cpp`.
+guard can switch its line off from the handler and a recovery on again.
+Each external interrupt has its own registration state. A timeout permits retry.
+Registration and secondary-core IPI configuration share a short distributor
+lock for packed register updates. Interrupt dispatch obtains the published
+handler and context by INTID. Software IPI lines are reserved while that mode is active. Host test of the gate: `Test/spi-gate.cpp`.
 
 ## CPU performance levels (`pagani-cpufreq`)
 

@@ -15,6 +15,9 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#if defined(PAGANI_ADSP_DARWIN24)
+#include <IOKit/IORegistryEntry.h>
+#endif
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <mach/vm_param.h>
@@ -31,6 +34,7 @@ extern "C" {
 __attribute__((weak)) volatile uint32_t pagani_panel_probe_quiet;
 #if defined(PAGANI_ADSP_DARWIN24)
 #include "NativeUfsPart.h"
+IOReturn armcpu_spi_resolve(IORegistryEntry *, unsigned, uint32_t *, bool *);
 IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
 IOReturn armcpu_spi_disable(uint32_t);
 #else
@@ -195,6 +199,18 @@ int opDoorbells(void *)
     IOReturn rc = kIOReturnNotReady;
     uint32_t readback = 0;
     uint64_t router = 0;
+#if defined(PAGANI_ADSP_DARWIN24)
+    auto *ipcc = IORegistryEntry::fromPath("IODeviceTree:/arm-io/ipcc");
+    uint32_t intid = 0;
+    bool edge = false;
+    rc = ipcc ? armcpu_spi_resolve(ipcc, 0, &intid, &edge) : kIOReturnNotFound;
+    OSSafeReleaseNULL(ipcc);
+    // Only attach the GIC line belonging to this driver's mapped LPASS mailbox.
+    if (rc != kIOReturnSuccess || edge || intid != kIpccIntid) {
+        trace("[adsp] IPCC interrupt route unavailable, polling");
+        return -19;
+    }
+#endif
     for (unsigned tries = 0;; ++tries) {   // the GIC driver may come up after this thread
         rc = armcpu_spi_attach(kIpccIntid, false, ipccIrq, nullptr, &readback, &router);
         if (rc != kIOReturnNotReady || tries == 40) break;

@@ -8,8 +8,6 @@
 #include <stdio.h>
 #include <string.h>
 
-struct Slot {uint32_t id; void (*handler) (void *); void *context; volatile uint64_t count;};
-
 static uint32_t dist[0x10000 / 4];
 static unsigned rwpPolls;
 static bool rwpResult = true;
@@ -29,15 +27,8 @@ static unsigned written ()
 
 int main ()
 {
-  Slot slots[16] = {};
-  slots[0].id = 332;
-  slots[1].id = 710;
-  slots[2].id = 994;
-  const uint32_t used = 3;
   unsigned checks = 0;
 #define CHECK(x) do {assert (x); checks++;} while (0)
-  CHECK (armCpuSpiAttached (slots, used, 332) && armCpuSpiAttached (slots, used, 994));
-  CHECK (!armCpuSpiAttached (slots, used, 336) && !armCpuSpiAttached (slots, 2, 994) && !armCpuSpiAttached (slots, 0, 332));
   // disable an attached line: ICENABLER10 (332 / 32 = 10) bit 12, then RWP
   CHECK (armCpuSpiGate (dist, true, true, 332, false, rwp) == ArmCpuSpiGateOk);
   CHECK (dist[(0x180 / 4) + 10] == (1U << 12) && rwpPolls == 1 && written () == 1);
@@ -50,8 +41,8 @@ int main ()
   CHECK (armCpuSpiGate (dist, true, true, 710, false, rwp) == ArmCpuSpiGateOk && dist[(0x180 / 4) + 22] == (1U << 6));
   memset (dist, 0, sizeof dist);
   // a line nobody attached, or out of the SPI range: refused, nothing written
-  CHECK (armCpuSpiGate (dist, true, armCpuSpiAttached (slots, used, 336), 336, false, rwp) == ArmCpuSpiGateNotAttached);
-  CHECK (armCpuSpiGate (dist, true, armCpuSpiAttached (slots, used, 336), 336, true, rwp) == ArmCpuSpiGateNotAttached);
+  CHECK (armCpuSpiGate (dist, true, false, 336, false, rwp) == ArmCpuSpiGateNotAttached);
+  CHECK (armCpuSpiGate (dist, true, false, 336, true, rwp) == ArmCpuSpiGateNotAttached);
   CHECK (armCpuSpiGate (dist, true, true, 31, false, rwp) == ArmCpuSpiGateNotAttached);
   CHECK (armCpuSpiGate (dist, true, true, 1020, true, rwp) == ArmCpuSpiGateNotAttached);
   CHECK (written () == 0 && rwpPolls == 2);

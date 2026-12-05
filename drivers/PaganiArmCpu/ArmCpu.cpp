@@ -8,6 +8,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <mach/processor_info.h>
 #include "ArmCpuSpiGate.h"
 #include "CpuFreqGovernor.h"
@@ -158,6 +159,9 @@ static const uint32_t kSgiPpiEnable = 0xffffU | (1U << 27);
 
 static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
 
+// Shared GICD group and trigger registers contain several independent interrupts.
+static IOSimpleLock *gSpiLock;
+
 static uint32_t read32 (uintptr_t base, unsigned offset)
 {
   return *reinterpret_cast<volatile uint32_t *>(base + offset);
@@ -172,13 +176,15 @@ static void write32 (uintptr_t base, unsigned offset, uint32_t value)
 static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)
 {
   const uint32_t id = kIpiSpiBase + core;
+  IOInterruptState state = IOSimpleLockLockDisableInterrupt (gSpiLock);
   write32 (dist, 0x80 + (id / 32) * 4, read32 (dist, 0x80 + (id / 32) * 4) | (1U << (id % 32)));
   write32 (dist, 0xc00 + (id / 16) * 4, read32 (dist, 0xc00 + (id / 16) * 4) | (2U << ((id % 16) * 2)));
-  write32 (dist, 0x400 + (id / 4) * 4, 0x80808080);
+  *reinterpret_cast<volatile uint8_t *> (dist + 0x400 + id) = 0x80;
   *reinterpret_cast<volatile uint64_t *>(dist + 0x6000 + 8ULL * id) = aff & 0xff00ffffffULL;
   __asm__ volatile ("dsb sy" ::: "memory");
   write32 (dist, 0x100 + (id / 32) * 4, 1U << (id % 32));
   __asm__ volatile ("dsb sy" ::: "memory");
+  IOSimpleLockUnlockEnableInterrupt (gSpiLock, state);
 }
 
 static void spiIpiSend (uintptr_t dist, uint32_t core)
@@ -230,10 +236,23 @@ static bool gRemoteGic = false; // sheng-smp-gic=1: the boot CPU prepares a new 
 // Group 1 non-secure, priority 0xa0, the given trigger and routed to the boot CPU (GICD_IROUTER, affinity routing is on),
 // then enabled. The handler runs in the primary interrupt context, before the EOI, and must clear a level source.
 // An SPI without a handler is counted and disabled instead of being acknowledged forever.
-#define ARMCPU_SPI_SLOTS 16
-struct ArmCpuSpi {uint32_t id; void (*handler) (void *); void *context; volatile uint64_t count;};
-static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
-static volatile uint32_t gSpiUsed = 0;
+enum { kFirstSpi = 32, kEndSpi = 1020 };
+enum { kSpiFree, kSpiConfiguring, kSpiAttached };
+struct ArmCpuSpi {
+  unsigned state;
+  void (*handler) (void *);
+  void *context;
+  uint64_t count;
+};
+static ArmCpuSpi gSpi[kEndSpi - kFirstSpi];
+
+static ArmCpuSpi *attachedSpi (uint32_t intid)
+{
+  if (intid < kFirstSpi || intid >= kEndSpi) { return nullptr; }
+  ArmCpuSpi *spi = &gSpi[intid - kFirstSpi];
+  return __atomic_load_n (&spi->state, __ATOMIC_ACQUIRE) == kSpiAttached ? spi : nullptr;
+}
+
 static uint64_t gBootAffinity = 0;
 extern "C" {
 volatile uint64_t armcpu_spi_unhandled = 0;
@@ -866,6 +885,8 @@ bool ArmCpu::prepareGic (void)
 {
   kprintf ("ArmCpu: map GICv3\n");
   if (!mapGic ()) { kprintf ("ArmCpu: GIC mapping failed\n"); return false; }
+  if (!gSpiLock) { gSpiLock = IOSimpleLockAlloc (); }
+  if (!gSpiLock) { return false; }
   kprintf ("ArmCpu: initialize distributor\n");
   if (!initDistributor ()) { kprintf ("ArmCpu: distributor initialization failed\n"); return false; }
   kprintf ("ArmCpu: wake boot redistributor\n");
@@ -911,8 +932,8 @@ void ArmCpu::enableGic (void)
     armcpu_gic_boot[6] = static_cast<uint32_t> (ig);
     armcpu_gic_boot[7] = static_cast<uint32_t> (sre);
   }
-  armcpu_gic_ready = 1;
   if (!secondary) {
+    __atomic_store_n (&armcpu_gic_ready, 1u, __ATOMIC_RELEASE);
     kprintf ("ArmCpu: GIC ready PPI=%08x PMR=%x IGRPEN1=%x SRE=%x\n",
              armcpu_gic_boot[1], armcpu_gic_boot[5], armcpu_gic_boot[6], armcpu_gic_boot[7]);
   }
@@ -930,7 +951,6 @@ bool ArmCpu::start (IOService *provider)
   gSelfIpi = selfIpi == 1;
   unsigned spiIpi = 0;
   PE_parse_boot_argn ("armcpu-spi-ipi", &spiIpi, sizeof (spiIpi));
-  gSpiIpi = spiIpi == 1;
   unsigned diagnostic = 0;
   PE_parse_boot_argn("armcpu-diagnostics", &diagnostic, sizeof(diagnostic));
   diagnosePower=diagnostic==1;
@@ -939,6 +959,7 @@ bool ArmCpu::start (IOService *provider)
   memcpy (&physical, reg->getBytesNoCopy (), sizeof (physical));
   logicalId = static_cast<uint32_t> (ml_get_cpu_number (physical));
   secondary = logicalId != static_cast<uint32_t> (ml_get_boot_cpu_number ());
+  if (!secondary) { gSpiIpi = spiIpi == 1; }
   cpufreqNoteCpu (logicalId, physical);
   idleNoteCpu (logicalId, physical);
   if (secondary) {
@@ -1133,6 +1154,29 @@ void ArmCpu::initCPU (bool boot)
   if (gSelfIpi) { signalCPU (this); }
 }
 
+static bool dispatchPeripheralSpi (uint32_t intid)
+{
+  if (intid < kFirstSpi || intid >= kEndSpi || !gDist) { return false; }
+  ArmCpuSpi *spi = attachedSpi (intid);
+  if (!spi) {
+    // An already pending interrupt may race the final enable on another CPU.
+    IOInterruptState state = IOSimpleLockLockDisableInterrupt (gSpiLock);
+    spi = attachedSpi (intid);
+    if (!spi) {
+      __atomic_add_fetch (&armcpu_spi_unhandled, 1, __ATOMIC_RELAXED);
+      __atomic_store_n (&armcpu_spi_unhandled_id, intid, __ATOMIC_RELAXED);
+      write32 (gDist, 0x180 + (intid / 32) * 4, 1U << (intid % 32));
+    }
+    IOSimpleLockUnlockEnableInterrupt (gSpiLock, state);
+  }
+  if (spi) {
+    __atomic_store_n (&armcpu_irq_phase, 7u, __ATOMIC_RELAXED);
+    __atomic_fetch_add (&spi->count, 1, __ATOMIC_RELAXED);
+    spi->handler (spi->context);
+  }
+  return true;
+}
+
 void ArmCpu::dispatch (void *target, void *, void *, int)
 {
   static_cast<ArmCpu *> (target)->interrupt ();
@@ -1168,20 +1212,7 @@ void ArmCpu::interrupt (void)
       armcpu_irq_phase = 5;
     } else {
       const uint32_t intid = static_cast<uint32_t> (id & 0xffffff);
-      ArmCpuSpi *spi = nullptr;
-      const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
-      for (uint32_t slot = 0; intid >= 32 && slot < used && spi == nullptr; slot++) {
-        if (gSpi[slot].id == intid) { spi = &gSpi[slot]; }
-      }
-      if (spi != nullptr) {
-        armcpu_irq_phase = 7;
-        spi->count = spi->count + 1;
-        spi->handler (spi->context);
-      } else if (intid >= 32 && gDist != 0) {
-        __atomic_add_fetch (&armcpu_spi_unhandled, 1, __ATOMIC_RELAXED);
-        armcpu_spi_unhandled_id = intid;
-        write32 (gDist, 0x180 + (intid / 32) * 4, 1U << (intid % 32));
-      } else {
+      if (!dispatchPeripheralSpi (intid)) {
         panic ("ArmCpu: unexpected architectural IRQ %llu", id);
       }
     }
@@ -1372,46 +1403,79 @@ const OSSymbol *ArmCpu::getCPUName (void)
   return cpuName;
 }
 
+// Resolve one GICv3 SPI from an ADT device. The board encodes three native-endian
+// cells per interrupt and resolves interrupt-parent when generating the ADT.
+extern "C" IOReturn armcpu_spi_resolve (IORegistryEntry *device, unsigned index, uint32_t *intid, bool *edge)
+{
+  if (!device || !intid || !edge) { return kIOReturnBadArgument; }
+  OSData *parent = OSDynamicCast (OSData, device->getProperty ("interrupt-parent"));
+  OSData *interrupts = OSDynamicCast (OSData, device->getProperty ("interrupts"));
+  constexpr unsigned specSize = 3 * sizeof (uint32_t);
+  if (!parent || parent->getLength () != sizeof (uint32_t) || !interrupts ||
+      interrupts->getLength () % specSize || index >= interrupts->getLength () / specSize) { return kIOReturnBadArgument; }
+  IORegistryEntry *controller = IORegistryEntry::fromPath ("IODeviceTree:/arm-io/intc");
+  if (!controller) { return kIOReturnNotReady; }
+  OSData *handle = OSDynamicCast (OSData, controller->getProperty ("phandle"));
+  OSData *width = OSDynamicCast (OSData, controller->getProperty ("#interrupt-cells"));
+  const uint32_t three = 3, zero = 0;
+  bool matches = handle && !parent->isEqualTo (&zero, sizeof (zero)) && handle->isEqualTo (parent) &&
+                 width && width->isEqualTo (&three, sizeof (three));
+  controller->release ();
+  if (!matches) { return kIOReturnUnsupported; }
+  uint32_t cells[3];
+  memcpy (cells, static_cast<const uint8_t *> (interrupts->getBytesNoCopy ()) + index * specSize, specSize);
+  if (cells[0] != 0 || cells[1] >= kEndSpi - kFirstSpi || (cells[2] != 1 && cells[2] != 4)) {
+    return kIOReturnUnsupported;
+  }
+  *intid = kFirstSpi + cells[1];
+  *edge = cells[2] == 1;
+  return kIOReturnSuccess;
+}
+
 // Readback after configuration: bit 0 group 1, bit 1 enabled, bit 2 edge, bits 8..15 priority; IROUTER separately.
 extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler) (void *), void *context,
                                        uint32_t *readback, uint64_t *router)
 {
-  if (gDist == 0 || armcpu_gic_ready == 0 || handler == nullptr) { return kIOReturnNotReady; }
+  if (!__atomic_load_n (&armcpu_gic_ready, __ATOMIC_ACQUIRE) || !handler) { return kIOReturnNotReady; }
   const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
-  if (intid < 32 || intid >= 1020 || intid >= interrupts) { return kIOReturnBadArgument; }
-  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
-  for (uint32_t slot = 0; slot < used; slot++) {
-    if (gSpi[slot].id == intid) { return kIOReturnExclusiveAccess; }
-  }
-  if (used >= ARMCPU_SPI_SLOTS) { return kIOReturnNoResources; }
+  if (intid < kFirstSpi || intid >= kEndSpi || intid >= interrupts) { return kIOReturnBadArgument; }
+  if (gSpiIpi && intid >= kIpiSpiBase && intid < kIpiSpiBase + ARMCPU_SMP_SLOTS) { return kIOReturnExclusiveAccess; }
+  ArmCpuSpi *spi = &gSpi[intid - kFirstSpi];
+  unsigned freeState = kSpiFree;
+  if (!__atomic_compare_exchange_n (&spi->state, &freeState, kSpiConfiguring, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) { return kIOReturnExclusiveAccess; }
   const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
   write32 (gDist, 0x180 + word, bit); // ICENABLER while it is reconfigured
-  if (!waitClear (gDist, 0, 1U << 31)) { return kIOReturnTimeout; }
+  if (!waitClear (gDist, 0, 1U << 31)) {
+    __atomic_store_n (&spi->state, static_cast<unsigned> (kSpiFree), __ATOMIC_RELEASE);
+    return kIOReturnTimeout;
+  }
+  IOInterruptState state = IOSimpleLockLockDisableInterrupt (gSpiLock);
   write32 (gDist, 0x80 + word, read32 (gDist, 0x80 + word) | bit); // IGROUPR: group 1 (RAZ/WI if secure owns it)
   *reinterpret_cast<volatile uint8_t *> (gDist + 0x400 + intid) = 0xa0;
   const unsigned cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2 + 1;
   write32 (gDist, cfg, (read32 (gDist, cfg) & ~(1U << shift)) | ((edge ? 1U : 0U) << shift));
   *reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid) = gBootAffinity;
-  gSpi[used] = {intid, handler, context, 0};
-  __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
+  spi->handler = handler;
+  spi->context = context;
   __asm__ volatile ("dsb sy" ::: "memory");
   write32 (gDist, 0x100 + word, bit); // ISENABLER
+  __asm__ volatile ("dsb sy" ::: "memory");
   if (readback != nullptr) {
     *readback = ((read32 (gDist, 0x80 + word) & bit) ? 1U : 0U) | ((read32 (gDist, 0x100 + word) & bit) ? 2U : 0U) |
                 (((read32 (gDist, cfg) >> shift) & 1U) << 2) |
                 (static_cast<uint32_t> (*reinterpret_cast<volatile uint8_t *> (gDist + 0x400 + intid)) << 8);
   }
   if (router != nullptr) { *router = *reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid); }
+  __atomic_store_n (&spi->state, static_cast<unsigned> (kSpiAttached), __ATOMIC_RELEASE);
+  IOSimpleLockUnlockEnableInterrupt (gSpiLock, state);
   return kIOReturnSuccess;
 }
 
 extern "C" uint64_t armcpu_spi_count (uint32_t intid)
 {
-  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
-  for (uint32_t slot = 0; slot < used; slot++) {
-    if (gSpi[slot].id == intid) { return gSpi[slot].count; }
-  }
-  return 0;
+  ArmCpuSpi *spi = attachedSpi (intid);
+  return spi ? __atomic_load_n (&spi->count, __ATOMIC_RELAXED) : 0;
 }
 
 // Switch an attached SPI off (GICD_ICENABLER, then RWP) or on again (GICD_ISENABLER); the slot and the line's configuration
@@ -1427,9 +1491,9 @@ static bool spiRwpClear (volatile uint32_t *)
 
 static IOReturn spiGate (uint32_t intid, bool enable)
 {
-  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
-  switch (armCpuSpiGate (reinterpret_cast<volatile uint32_t *> (gDist), gDist != 0 && armcpu_gic_ready != 0,
-                         armCpuSpiAttached (gSpi, used, intid), intid, enable, spiRwpClear)) {
+  if (!__atomic_load_n (&armcpu_gic_ready, __ATOMIC_ACQUIRE)) { return kIOReturnNotReady; }
+  switch (armCpuSpiGate (reinterpret_cast<volatile uint32_t *> (gDist), true, attachedSpi (intid) != nullptr,
+                         intid, enable, spiRwpClear)) {
   case ArmCpuSpiGateOk: return kIOReturnSuccess;
   case ArmCpuSpiGateNotReady: return kIOReturnNotReady;
   case ArmCpuSpiGateNotAttached: return kIOReturnBadArgument;
