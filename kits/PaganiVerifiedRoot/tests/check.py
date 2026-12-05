@@ -7,6 +7,8 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
+import struct
 import subprocess
 import uuid
 
@@ -14,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--output', type=Path, required=True)
 parser.add_argument('--openssl-prefix', type=Path, required=True)
+parser.add_argument('--target', choices=('arm64-apple-ios17.0', 'arm64e-apple-ios18.0'), default='arm64-apple-ios17.0')
 args = parser.parse_args()
 out = args.output.resolve()
 out.mkdir(parents=True, exist_ok=True)
@@ -36,13 +39,25 @@ data = bytes((i * 23 + i // 4096) & 255 for i in range(4096 * 3 + 512))
 record = manifest.make(io.BytesIO(data), len(data), keys / 'owner.pem', keys / 'owner-public.pem',
                        uuid.UUID('01e286f1-f4dd-4b2f-99d9-4973337fc788'), 7, out / 'signed')
 library = out / 'verified-root.dylib'
-subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-dynamiclib',
+darwin = platform.system() == 'Darwin'
+host_flags = ['xcrun', 'clang', '-dynamiclib'] if darwin else ['cc', '-shared', '-fPIC']
+subprocess.run([*host_flags, '-std=c11', '-Wall', '-Wextra', '-Werror',
                 '-I', ROOT / 'include', '-I', args.openssl_prefix / 'include', ROOT / 'src/verified_root.c',
                 ROOT / 'tests/openssl_provider.c', '-L', args.openssl_prefix / 'lib', '-lcrypto', '-o', library], check=True)
-sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
-subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-isysroot', sdk,
+arch = args.target.split('-')[0]
+if darwin:
+    cross = ['xcrun', '--sdk', 'iphoneos', 'clang']
+elif arch == 'arm64e':
+    cross = [os.environ.get('UNIXNU_IOS18_CLANG', '/opt/unixnu-linux/llvm-arm64e-ios18/bin/clang')]
+else:
+    cross = ['clang']
+obj = out / f'verified-root-{arch}.o'
+subprocess.run([*cross, '-target', args.target, '-mkernel',
                 '-std=c11', '-ffreestanding', '-Wall', '-Wextra', '-Werror', '-I', ROOT / 'include',
-                '-c', ROOT / 'src/verified_root.c', '-o', out / 'verified-root-arm64.o'], check=True)
+                '-c', ROOT / 'src/verified_root.c', '-o', obj], check=True)
+subtype = 0xc0000002 if arch == 'arm64e' else 0
+if struct.unpack_from('<4I', obj.read_bytes()) != (0xfeedfacf, 0x0100000c, subtype, 1):
+    raise SystemExit(f'{obj}: expected {args.target} kernel ABI')
 
 
 class View(ctypes.Structure):
@@ -105,7 +120,8 @@ changed = bytearray(envelope)
 changed[120:152] = __import__('hashlib').sha256(other_key).digest()
 opened(bytes(changed), anchor=other_key, expected=3)
 checks.append('matching attacker-selected key identifier cannot replace the actual RSA signature')
-report = dict(real_c_parser=True, real_openssl_signature_verification=True, native_arm64_ios17_cross_compile=True,
+report = dict(real_c_parser=True, real_openssl_signature_verification=True, native_arm64_ios17_cross_compile=arch == 'arm64',
+              kernel_target=args.target, kernel_macho_subtype=hex(subtype),
               checks=checks, qemu_tested=False, boot_root_authenticated=False, hardware_tested=False)
 (out / 'checks.json').write_text(json.dumps(report, indent=2) + '\n')
 print('PASS:', len(checks), 'groups using real RSA signatures and actual C block verification; host only')
