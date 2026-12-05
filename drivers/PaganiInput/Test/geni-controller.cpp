@@ -95,7 +95,7 @@ struct IOMapper : IOService {
                            IODMAMapSpecification *spec, void *cmd, void *list, uint64_t *addr, uint64_t *len) {
         assert(!off && bytes == 4096 && !cmd && !list && b->wired && spec->alignment == bytes && spec->device && spec->numAddressBits == 32);
         bool tx = b->direction == kIODirectionOut;
-        assert(access == (tx ? kIODMAMapReadAccess : kIODMAMapWriteAccess));
+        assert(access == (tx ? kIODMAMapReadAccess : (kIODMAMapReadAccess | kIODMAMapWriteAccess)));
         if (!tx && failRx) return kIOReturnNoMemory;
         *addr = tx ? 0x40002000ULL : 0x40008000ULL;
         if (outside) *addr = PAGANI_TOUCH_IOVA_BASE + PAGANI_TOUCH_IOVA_BYTES;

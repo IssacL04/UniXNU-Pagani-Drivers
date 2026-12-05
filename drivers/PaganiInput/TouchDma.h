@@ -9,7 +9,8 @@ extern "C" {
 }
 
 // One prepared kernel page and its mapping in the QUP1 domain. The mapper
-// receives only the access needed by this DMA direction.
+// gets a read-only TX page and a separate writable RX page. ARM stage-1
+// writable leaves also permit reads, as in IOMemoryDescriptor::dmaMap.
 struct TouchDmaPage {
     static constexpr size_t bytes = 4096;
     IOBufferMemoryDescriptor *buffer = nullptr;
@@ -33,7 +34,9 @@ struct TouchDmaPage {
         spec.alignment = bytes;
         spec.numAddressBits = 32;
         spec.device = device;
-        rc = mapper->iovmMapMemory(buffer, 0, bytes, tx ? kIODMAMapReadAccess : kIODMAMapWriteAccess,
+        uint32_t access = kIODMAMapReadAccess;
+        if (!tx) access |= kIODMAMapWriteAccess;
+        rc = mapper->iovmMapMemory(buffer, 0, bytes, access,
                                    &spec, nullptr, nullptr, &address, &length);
         if (rc != kIOReturnSuccess) return rc;
         mapped = true;
