@@ -39,12 +39,29 @@ static UINT64 U64(const void *p) { UINT64 v; memcpy(&v,p,8); return v; }
 '''
 with tempfile.TemporaryDirectory(prefix='darwinboot-kernel-') as tmp:
     work = Path(tmp)
-    (work / 'parser.c').write_text(preamble + types + parser + '\nint check(const UINT8 *p, UINTN n) { KERNEL k; return ParseKernel(p,n,&k); }\n')
+    (work / 'parser.c').write_text(preamble + types + parser + '''
+int check(const UINT8 *p, UINTN n) { KERNEL k; return ParseKernel(p,n,&k); }
+int layout(const UINT8 *p, UINTN n, UINT64 *values) {
+    KERNEL kernel;
+    int status = ParseKernel(p, n, &kernel);
+    if (!status) {
+        values[0] = kernel.Base;
+        values[1] = kernel.Segments[0].Address - kernel.Base;
+        values[2] = kernel.Entry - kernel.Base;
+    }
+    return status;
+}
+''')
     subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC', str(work / 'parser.c'), '-o', str(work / 'parser.dylib')], check=True)
     lib = ctypes.CDLL(str(work / 'parser.dylib'))
     lib.check.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
     def check(blob):
         return lib.check(ctypes.create_string_buffer(bytes(blob)), len(blob))
+    lib.layout.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64)]
+    def layout(blob):
+        values = (ctypes.c_uint64 * 3)()
+        assert lib.layout(bytes(blob), len(blob), values) == 0
+        return tuple(values)
     base = 0xfffffff007004000
     segment = struct.pack('<II16sQQQQiiII', 0x19, 72, b'__TEXT', base, 4096, 0, 4096, 5, 5, 0, 0)
     thread = bytearray(288)
@@ -56,6 +73,8 @@ with tempfile.TemporaryDirectory(prefix='darwinboot-kernel-') as tmp:
     for subtype in (0, 2, 0x80000002, 0xc0000002):
         struct.pack_into('<I', blob, 8, subtype)
         assert check(blob) == 0, hex(subtype)
+        prefix = 0x4000 if subtype else 0
+        assert layout(blob) == (base - prefix, prefix, prefix + 1024)
     for offset, fmt, value, status in ((8, '<I', 3, 3), (8, '<I', 1, 3), (12, '<I', 12, 1),
                                      (20, '<I', 4096, 1), (32+48, '<Q', 4097, 1),
                                      (32+72+272, '<Q', base+4096, 1)):
@@ -72,7 +91,14 @@ with tempfile.TemporaryDirectory(prefix='darwinboot-kernel-') as tmp:
     collection[child_offset:child_offset + 392] = blob[:392]
     struct.pack_into('<I', collection, child_offset + 24, 0x80000000)
     assert check(collection) == 0
-    for at, value in ((child_offset + 8, 0), (child_offset + 24, 0),
+    assert layout(collection) == (base - 0x4000, 0x4000, 0x4400)
+    # The fileset emitter keeps the donor root subtype and gives the native
+    # executable the kernel ABI v0 subtype and a relocated entry.
+    struct.pack_into('<I', collection, 8, 2)
+    assert check(collection) == 0
+    for at, value in ((child_offset + 8, 0), (child_offset + 8, 0x80000002),
+                      (child_offset + 8, 0xc1000002), (child_offset + 24, 0),
+                      (child_offset + 32 + 72 + 272, (base + 2048) & 0xffffffff),
                       (392 + 8, 0), (child_offset + 32 + 60, 7)):
         bad = bytearray(collection)
         struct.pack_into('<I', bad, at, value)

@@ -179,8 +179,14 @@ ParseKernelHeader (CONST UINT8 *Data, UINTN Size, UINTN Header, KERNEL *Kernel)
           (Kernel->Segments[Other].Address < Segment->Address + Segment->Size)) { return EFI_LOAD_ERROR; }
     }
   }
-  if (!Executable || (Kernel->Entry & 3) || (Kernel->Base & EFI_PAGE_MASK) ||
-      (Kernel->Base > MAX_UINT64 - WINDOW_SIZE) ||
+  if (!Executable || (Kernel->Entry & 3) || (Kernel->Base & EFI_PAGE_MASK)) { return EFI_LOAD_ERROR; }
+  // The arm64e bootstrap installs 2 MiB blocks. Reserve the first block in
+  // full, including the space before the first segment (16 KiB on 22H384).
+  // Segment and entry addresses retain their offsets within the window.
+  if ((Header == 0) && ((U32 (Data + 8) & 0x00ffffff) == 2)) {
+    Kernel->Base &= ~(UINT64)(SIZE_2MB - 1);
+  }
+  if ((Kernel->Base > MAX_UINT64 - WINDOW_SIZE) ||
       (Kernel->End - Kernel->Base > WINDOW_SIZE - SIZE_2MB)) { return EFI_LOAD_ERROR; }
   return EFI_SUCCESS;
 }
@@ -200,6 +206,8 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
   UINTN      Index;
   UINTN      Other;
   UINT32     Length;
+  UINT32     CollectionSubtype;
+  UINT32     KernelSubtype;
   BOOLEAN    Found;
   BOOLEAN    Covered;
   SEGMENT    *Child;
@@ -234,8 +242,13 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
       if (!Covered) { return EFI_LOAD_ERROR; }
       if ((Index - Name == sizeof ("com.apple.kernel") - 1) &&
           (CompareMem (Data + Offset + Name, "com.apple.kernel", sizeof ("com.apple.kernel")) == 0)) {
+        // 22H384 declares arm64e on the collection and the versioned
+        // arm64e kernel ABI v0 on its executable member.
+        CollectionSubtype = U32 (Data + 8);
+        KernelSubtype = U32 (Data + Header + 8);
         if (Found || (U32 (Data + Header + 12) != 2) ||
-            (U32 (Data + Header + 8) != U32 (Data + 8)) ||
+            ((KernelSubtype != CollectionSubtype) &&
+             !((CollectionSubtype == 2) && (KernelSubtype == 0xc0000002))) ||
             ((U32 (Data + Header + 24) & 0x80000000) == 0)) { return EFI_LOAD_ERROR; }
         Found = TRUE;
         Status = ParseKernelHeader (Data, Size, Header, &Member);
