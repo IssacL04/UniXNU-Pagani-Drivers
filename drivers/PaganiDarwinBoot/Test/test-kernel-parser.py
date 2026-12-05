@@ -9,7 +9,8 @@ import tempfile
 
 source = (Path(__file__).resolve().parents[1] / 'DarwinBootPkg/Driver/DarwinBoot.c').read_text()
 types = source[source.index('typedef struct {'):source.index('STATIC EFI_HANDLE')]
-parser = source[source.index('STATIC\nEFI_STATUS\nParseKernelHeader'):source.index('STATIC\nBOOLEAN\nAdtNode')]
+end = source.index('\n}\n', source.index('STATIC\nEFI_STATUS\nParseKernel (')) + 3
+parser = source[source.index('STATIC\nEFI_STATUS\nParseKernelHeader'):end]
 preamble = '''
 #include <stdint.h>
 #include <stddef.h>

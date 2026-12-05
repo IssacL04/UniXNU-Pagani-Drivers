@@ -272,6 +272,7 @@ FillRandomSeed (UINT8 *Seed, UINTN Size)
   EFI_RNG_PROTOCOL *Rng;
   EFI_STATUS       Status;
 
+  if (!IsZeroBuffer (Seed, Size)) { return EFI_COMPROMISED_DATA; }
   Status = gBS->LocateProtocol (&gEfiRngProtocolGuid, NULL, (VOID **)&Rng);
   if (EFI_ERROR (Status)) { return Status; }
   Status = Rng->GetRNG (Rng, NULL, Size, Seed);
