@@ -26,7 +26,7 @@ when the service restarts. Boot argument `pagani-adsp=1` enables the DSP.
 
 The file service requires an IOMapper on the board's `adsp-sensor-dma` provider.
 It maps an 8 MiB coherent buffer to a contiguous 32-bit device address for
-context bank 4. It serves a snapshot of the Data volume's
+FastRPC message bank 4. The file client checks the provider’s IOMapperID against the sensor domain and carries that identity on each DMA request. It serves a snapshot of the Data volume's
 `/private/var/ngpu/sensors/pack.bin`. Install a pack from the phone's Android
 sensor dump with `scripts/make-sensor-pack.py --dump DIR --data-root MOUNT`.
 The translated mapper provider, device-specific calibration and a capture of

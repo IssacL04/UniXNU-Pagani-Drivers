@@ -140,6 +140,15 @@ public:
         bool matches = handle && handle->isEqualTo(cells, sizeof cells[0]);
         OSSafeReleaseNULL(smmu);
         if (!matches) return false;
+        IORegistryEntry *engine = IORegistryEntry::fromPath("IODeviceTree:/arm-io/qup1-spi4");
+        auto parent = engine ? OSDynamicCast(OSData, engine->getProperty("iommu-parent")) : nullptr;
+        auto id = OSDynamicCast(OSData, domain->getProperty(gIOMapperIDKey));
+        // DMA requests name this controller as their device. Give it SE4's
+        // native mapper identity so XNU can resolve that same shared domain.
+        bool bound = parent && parent->getLength() == sizeof(uint32_t) && id && id->isEqualTo(parent)
+                     && setProperty("iommu-parent", parent);
+        OSSafeReleaseNULL(engine);
+        if (!bound) return false;
         if (!PaganiTouchController::start(provider)) return false;
         domain->retain();
         mapper = domain;

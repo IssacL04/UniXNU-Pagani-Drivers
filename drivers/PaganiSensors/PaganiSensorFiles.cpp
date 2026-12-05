@@ -50,7 +50,7 @@ bool initLock() {
         IOLockFree(lock);
     return true;
 }
-bool sensorDomain(IOMapper *mapper) {
+bool bindSensorDomain(IOMapper *mapper, IOService *client) {
     auto *nub = mapper ? mapper->getProvider() : nullptr;
     if (!nub || strcmp(nub->getName(), "adsp-sensor-dma") || !nub->getProperty("dma-coherent")) return false;
     const auto *routes = OSDynamicCast(OSData, nub->getProperty("iommus"));
@@ -66,7 +66,10 @@ bool sensorDomain(IOMapper *mapper) {
     auto *handle = smmu ? OSDynamicCast(OSData, smmu->getProperty("phandle")) : nullptr;
     bool matches = handle && handle->isEqualTo(cells, sizeof(cells[0]));
     OSSafeReleaseNULL(smmu);
-    return matches;
+    auto *parent = OSDynamicCast(OSData, nub->getProperty("AAPL,phandle"));
+    auto *id = OSDynamicCast(OSData, mapper->getProperty(gIOMapperIDKey));
+    return matches && parent && parent->getLength() == sizeof(uint32_t) && id && id->isEqualTo(parent)
+           && client->setProperty("iommu-parent", parent);
 }
 }
 
@@ -196,7 +199,7 @@ bool PaganiSensorFiles::start(IOService *provider) {
     auto *domain = OSDynamicCast(IOMapper, provider);
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("pagani-adsp", &enabled, sizeof(enabled)) || enabled != 1 ||
-        !sensorDomain(domain) || !initLock() || !IOService::start(provider)) return false;
+        !bindSensorDomain(domain, this) || !initLock() || !IOService::start(provider)) return false;
     mapper = domain;
     mapper->retain();
     retain();

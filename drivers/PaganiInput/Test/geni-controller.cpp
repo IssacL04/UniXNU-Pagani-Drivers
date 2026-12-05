@@ -39,12 +39,26 @@ struct OSData : Object {
     size_t getLength() { return size; }
     void *getBytesNoCopy() { return cells; }
     bool isEqualTo(const void *value, size_t n) { return size == n && !memcmp(cells, value, n); }
+    bool isEqualTo(OSData *other) { return other && isEqualTo(other->cells, other->size); }
 };
+static const char *gIOMapperIDKey = "IOMapperID";
 struct IORegistryEntry : Object {
-    OSData data, geometry;
-    Object *getProperty(const char *name) { return !strcmp(name, "qcom,iommu-geometry") ? &geometry : &data; }
+    OSData data, geometry, mapperID;
+    OSData *iommuParent = nullptr;
+    Object *getProperty(const char *name) {
+        if (!strcmp(name, "iommu-parent")) return iommuParent;
+        if (!strcmp(name, gIOMapperIDKey)) return &mapperID;
+        return !strcmp(name, "qcom,iommu-geometry") ? &geometry : &data;
+    }
+    bool setProperty(const char *name, OSData *obj) {
+        assert(!strcmp(name, "iommu-parent")); iommuParent = obj; return true;
+    }
     static IORegistryEntry *fromPath(const char *path) {
-        static IORegistryEntry smmu;
+        static IORegistryEntry smmu, engine;
+        if (!strcmp(path, "IODeviceTree:/arm-io/qup1-spi4")) {
+            engine.mapperID.size = 4; engine.mapperID.cells[0] = 42;
+            engine.iommuParent = &engine.mapperID; engine.retain(); return &engine;
+        }
         assert(!strcmp(path, "IODeviceTree:/arm-io/apps-smmu"));
         smmu.data.size = 4;
         smmu.retain();
@@ -94,6 +108,7 @@ struct IOMapper : IOService {
     IOReturn iovmMapMemory(IOBufferMemoryDescriptor *b, size_t off, size_t bytes, unsigned access,
                            IODMAMapSpecification *spec, void *cmd, void *list, uint64_t *addr, uint64_t *len) {
         assert(!off && bytes == 4096 && !cmd && !list && b->wired && spec->alignment == bytes && spec->device && spec->numAddressBits == 32);
+        assert(mapperID.isEqualTo(spec->device->iommuParent));
         bool tx = b->direction == kIODirectionOut;
         assert(access == (tx ? kIODMAMapReadAccess : (kIODMAMapReadAccess | kIODMAMapWriteAccess)));
         if (!tx && failRx) return kIOReturnNoMemory;
@@ -170,6 +185,9 @@ int main(int argc, char **argv) {
     uint64_t geometry[] = {PAGANI_TOUCH_IOVA_BASE, PAGANI_TOUCH_IOVA_BYTES};
     memcpy(nub.geometry.cells, geometry, sizeof geometry);
     nub.geometry.size = sizeof geometry;
+    mapper.mapperID.size = 4;
+    assert(!driver.start(&mapper));
+    mapper.mapperID.cells[0] = 42;
     assert(driver.start(&mapper) && driver.published && !driver.touchEngine());
 
     auto &se = registers[PAGANI_TOUCH_SE];

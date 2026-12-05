@@ -33,16 +33,24 @@ struct OSData : Ref {
     size_t getLength() const { return words.size() * sizeof(uint32_t); }
     const void *getBytesNoCopy() const { return words.data(); }
     bool isEqualTo(const void *p, size_t n) const { return n == getLength() && !memcmp(p, words.data(), n); }
+    bool isEqualTo(const OSData *other) const { return other && words == other->words; }
 };
-static OSData routes, bank, handle, coherent;
+static OSData routes, bank, handle, coherent, domainID, publishedID;
+static const char *gIOMapperIDKey = "IOMapperID";
 struct IORegistryEntry : Ref {
+    OSData *iommuParent = nullptr;
     static IORegistryEntry *fromPath(const char *);
     virtual const char *getName() const { return "adsp-sensor-dma"; }
     Ref *getProperty(const char *s) {
         if (!strcmp(s, "iommus")) return &routes;
         if (!strcmp(s, "phandle")) return &handle;
+        if (!strcmp(s, "AAPL,phandle")) return &domainID;
+        if (!strcmp(s, gIOMapperIDKey)) return &publishedID;
         if (!strcmp(s, "qcom,fastrpc-context-bank")) return &bank;
         return !strcmp(s, "dma-coherent") ? &coherent : nullptr;
+    }
+    bool setProperty(const char *key, OSData *value) {
+        assert(!strcmp(key, "iommu-parent")); iommuParent = value; return true;
     }
 };
 static IORegistryEntry smmu;
@@ -78,6 +86,7 @@ struct IOMapper : IOService {
                       IODMAMapSpecification *spec, void *, void *, uint64_t *addr, uint64_t *len) {
         assert(prepared && !mapped && !offset && size == SSR_ARENA_BYTES && flags == 3);
         assert(spec->device && spec->alignment == 4096 && spec->numAddressBits == 32);
+        if (spec->device != &nub) assert(publishedID.isEqualTo(spec->device->iommuParent));
         mapped = true; *addr = base; *len = length; return 0;
     }
     int iovmUnmapMemory(IOBufferMemoryDescriptor *, void *, uint64_t addr, uint64_t len) {
@@ -221,7 +230,9 @@ int main(int argc, char **argv) {
     bank.words = {3};
     PaganiSensorFiles service;
     assert(!service.start(&domain));
-    bank.words = {4}; enabled = 0;
+    bank.words = {4}; domainID.words = {33}; publishedID.words = {42};
+    assert(!service.start(&domain));
+    publishedID.words = domainID.words; enabled = 0;
     assert(!service.start(&domain));
     enabled = 1;
     for (unsigned generation : {7u, 8u}) {
