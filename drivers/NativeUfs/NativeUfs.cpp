@@ -1258,7 +1258,71 @@ public:
   IOReturn setWriteCacheState (bool) override { return kIOReturnUnsupported; }
   IOReturn doAsyncReadWrite (IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *) override;
 };
+#if defined(PAGANI_UFS_DONOR_STORAGE)
+extern "C" const OSMetaClass *pagani_ufs_register_block_class (unsigned, const OSMetaClass *(*)(const OSMetaClass *));
+static const OSMetaClass *gStorageParent;
+static const OSMetaClass *gWindowClass;
+
+extern "C" const OSMetaClass *pagani_ufs_storage_parent ()
+{
+  return gStorageParent;
+}
+
+NativeUfsBlock::MetaClass::MetaClass ()
+  : OSMetaClass ("NativeUfsBlock", gStorageParent, sizeof (NativeUfsBlock)) {}
+
+// The freestanding kernel SDK does not provide the standard placement-new header.
+struct WindowClassStorage {
+  alignas (NativeUfsBlock::MetaClass) unsigned char bytes[sizeof (NativeUfsBlock::MetaClass)];
+};
+inline void *operator new (size_t, WindowClassStorage &storage) noexcept { return storage.bytes; }
+
+static const OSMetaClass *constructWindowClass (const OSMetaClass *parent)
+{
+  // Called once under the kext load lock, within XNU's class registration.
+  gStorageParent = parent;
+  static WindowClassStorage storage;
+  return ::new (storage) NativeUfsBlock::MetaClass;
+}
+
+OSObject *NativeUfsBlock::MetaClass::alloc () const
+{
+  return __atomic_load_n (&gWindowClass, __ATOMIC_ACQUIRE) == this ? new NativeUfsBlock : nullptr;
+}
+
+const OSMetaClass *NativeUfsBlock::getMetaClass () const
+{
+  return __atomic_load_n (&gWindowClass, __ATOMIC_ACQUIRE);
+}
+
+NativeUfsBlock::NativeUfsBlock () : IOBlockStorageDevice (__atomic_load_n (&gWindowClass, __ATOMIC_ACQUIRE))
+{
+  getMetaClass ()->instanceConstructed ();
+}
+NativeUfsBlock::~NativeUfsBlock () {}
+OSDefineOperatorMethods (NativeUfsBlock)
+
+static NativeUfsBlock *allocateWindowBlock ()
+{
+  const OSMetaClass *meta = __atomic_load_n (&gWindowClass, __ATOMIC_ACQUIRE);
+  if (!meta) {
+    meta = pagani_ufs_register_block_class (sizeof (IOBlockStorageDevice), constructWindowClass);
+    if (!meta) { return nullptr; }
+    __atomic_store_n (&gWindowClass, meta, __ATOMIC_RELEASE);
+  }
+  return static_cast<NativeUfsBlock *> (meta->alloc ());
+}
+
+static NativeUfsBlock *castWindowBlock (IOService *service)
+{
+  const OSMetaClass *meta = __atomic_load_n (&gWindowClass, __ATOMIC_ACQUIRE);
+  return meta ? static_cast<NativeUfsBlock *> (OSMetaClassBase::safeMetaCast (service, meta)) : nullptr;
+}
+#else
 OSDefineMetaClassAndStructors (NativeUfsBlock, IOBlockStorageDevice)
+static NativeUfsBlock *allocateWindowBlock () { return OSTypeAlloc (NativeUfsBlock); }
+static NativeUfsBlock *castWindowBlock (IOService *service) { return OSDynamicCast (NativeUfsBlock, service); }
+#endif
 
 extern "C" {
 volatile uint32_t native_ufs_blocks_published = 0;
@@ -1418,7 +1482,7 @@ bool NativeUfsBlock::signedVolumeUuid (char out[37]) const
 // UFS window, otherwise 1 if its signed volume UUID equals `uuid`, else 0.
 extern "C" int native_ufs_block_authenticates (IOService *provider, const char *uuid, uint8_t *digest)
 {
-  NativeUfsBlock *block = OSDynamicCast (NativeUfsBlock, provider);
+  NativeUfsBlock *block = castWindowBlock (provider);
   if (!block) {
     return -1;
   }
@@ -1930,7 +1994,7 @@ bool NativeUfs::startRoot (IOService *provider)
       gRootDiagnostic.publicationPhase = static_cast<unsigned> (UfsRootPhase::Prepare);
       gRootDiagnostic.publicationWindow = index;
       gRootDiagnostic.windowBytes = layout->window[index].size;
-      NativeUfsBlock *device = OSTypeAlloc (NativeUfsBlock);
+      NativeUfsBlock *device = allocateWindowBlock ();
       gPendingDevice[index] = device;
       gPendingAttached[index] = false;
       gPendingUuid[index][0] = 0;
