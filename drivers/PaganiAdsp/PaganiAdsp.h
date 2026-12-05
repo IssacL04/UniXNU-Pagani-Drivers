@@ -67,6 +67,7 @@ typedef struct {
 } PaganiAdspChannelConfig;
 
 /* Registers a channel; null when the driver is off, out of channel slots or memory, or on a bad argument. A name may be registered once. */
+void pagani_adsp_start(void);
 PaganiAdspChannel *pagani_adsp_channel(const char *name, uint32_t intent_size, uint32_t intent_count, int initiator,
                                        const PaganiAdspClient *client, void *context);
 PaganiAdspChannel *pagani_adsp_channel_config(const PaganiAdspChannelConfig *config, const PaganiAdspClient *client, void *context);
