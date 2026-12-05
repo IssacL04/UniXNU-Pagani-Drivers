@@ -16,7 +16,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #if defined(PAGANI_ADSP_DARWIN24)
-#include <IOKit/IORegistryEntry.h>
+#include <IOKit/IOService.h>
 #endif
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -35,8 +35,6 @@ __attribute__((weak)) volatile uint32_t pagani_panel_probe_quiet;
 #if defined(PAGANI_ADSP_DARWIN24)
 #include "NativeUfsPart.h"
 IOReturn armcpu_spi_resolve(IORegistryEntry *, unsigned, uint32_t *, bool *);
-IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
-IOReturn armcpu_spi_disable(uint32_t);
 #else
 __attribute__((weak)) void boot_progress_trace(const char *) {}
 __attribute__((weak)) int native_ufs_part_find(const char *, uint32_t *, uint64_t *, uint64_t *) {return 0;}
@@ -92,6 +90,9 @@ Sm8750CmdDb *gDb;
 Window gSmem, gMutex, gIpcc, gAoss, gRsc, gCmdDb;
 volatile uint32_t gPending;
 volatile uint32_t gIrqAttached, gIrqOff, gIrqStorms;
+#if defined(PAGANI_ADSP_DARWIN24)
+IOService *gIpccNub; // retained by the worker from registration through synchronous teardown
+#endif
 uint64_t gIrqWindow;
 uint32_t gIrqInWindow;
 char gPartition[24] = "modem_a";
@@ -130,7 +131,11 @@ uint32_t waitEvents(uint32_t ms)
     thread_block(THREAD_CONTINUE_NULL);
     return __atomic_exchange_n(&gPending, 0u, __ATOMIC_ACQ_REL);
 }
+#if defined(PAGANI_ADSP_DARWIN24)
+void ipccIrq(OSObject *, void *, IOService *nub, int source)
+#else
 void ipccIrq(void *)
+#endif
 {
     uint32_t bits = 0;
     unsigned n = 0;
@@ -149,7 +154,11 @@ void ipccIrq(void *)
     nanoseconds_to_absolutetime(1000000000ull, &second);
     if (now - gIrqWindow > second) {gIrqWindow = now; gIrqInWindow = 0;}
     if (n == 32 || ++gIrqInWindow > kStormPerSecond) {
+#if defined(PAGANI_ADSP_DARWIN24)
+        nub->disableInterrupt(source);
+#else
         armcpu_spi_disable(kIpccIntid);
+#endif
         __atomic_store_n(&gIrqOff, 1u, __ATOMIC_RELEASE);
         __atomic_fetch_add(&gIrqStorms, 1u, __ATOMIC_RELAXED);
         bits |= PaganiAdspEvPoll;
@@ -194,36 +203,71 @@ int opHwlock(void *, int take)
     return 0;
 }
 void opRing(void *, uint32_t signal) {wr(gIpcc, kIpccSend, PaganiAdspIpccClientLpass << 16 | signal);}
+#if defined(PAGANI_ADSP_DARWIN24)
+IOReturn releaseIpccInterrupt()
+{
+    if (!gIpccNub) return kIOReturnSuccess;
+    IOReturn rc = gIpccNub->unregisterInterrupt(0);
+    if (rc == kIOReturnSuccess) { OSSafeReleaseNULL(gIpccNub); }
+    return rc;
+}
+
+IOReturn registerIpccInterrupt()
+{
+    IOReturn rc = releaseIpccInterrupt();
+    if (rc != kIOReturnSuccess) return rc;
+    // An unresolved IOService registration waits for its controller. Bound that
+    // wait here so a diagnostic boot with the GIC disabled still reaches polling.
+    auto *matching = IOService::serviceMatching("PaganiGicInterruptController");
+    IOService *controller = matching ? IOService::waitForMatchingService(matching, 10000000000ULL) : nullptr;
+    OSSafeReleaseNULL(matching);
+    if (!controller) return kIOReturnNotReady;
+    controller->release();
+    auto *entry = IORegistryEntry::fromPath("IODeviceTree:/arm-io/ipcc");
+    IOService *nub = OSDynamicCast(IOService, entry);
+    uint32_t intid = 0;
+    bool edge = false;
+    rc = nub ? armcpu_spi_resolve(nub, 0, &intid, &edge) : kIOReturnNotFound;
+    if (rc == kIOReturnSuccess && (edge || intid != kIpccIntid)) rc = kIOReturnUnsupported;
+    if (rc == kIOReturnSuccess) rc = nub->registerInterrupt(0, nub, ipccIrq);
+    if (rc != kIOReturnSuccess) {
+        OSSafeReleaseNULL(entry);
+        return rc;
+    }
+    gIpccNub = nub;
+    __atomic_store_n(&gIrqOff, 0u, __ATOMIC_RELEASE);
+    gIrqInWindow = 0;
+    gIrqWindow = mach_absolute_time();
+    rc = nub->enableInterrupt(0);
+    if (rc != kIOReturnSuccess) releaseIpccInterrupt();
+    return rc;
+}
+#endif
+
 int opDoorbells(void *)
 {
+#if defined(PAGANI_ADSP_DARWIN24)
+    IOReturn rc = registerIpccInterrupt();
+#else
     IOReturn rc = kIOReturnNotReady;
     uint32_t readback = 0;
     uint64_t router = 0;
-#if defined(PAGANI_ADSP_DARWIN24)
-    auto *ipcc = IORegistryEntry::fromPath("IODeviceTree:/arm-io/ipcc");
-    uint32_t intid = 0;
-    bool edge = false;
-    rc = ipcc ? armcpu_spi_resolve(ipcc, 0, &intid, &edge) : kIOReturnNotFound;
-    OSSafeReleaseNULL(ipcc);
-    // Only attach the GIC line belonging to this driver's mapped LPASS mailbox.
-    if (rc != kIOReturnSuccess || edge || intid != kIpccIntid) {
-        trace("[adsp] IPCC interrupt route unavailable, polling");
-        return -19;
-    }
-#endif
     for (unsigned tries = 0;; ++tries) {   // the GIC driver may come up after this thread
         rc = armcpu_spi_attach(kIpccIntid, false, ipccIrq, nullptr, &readback, &router);
         if (rc != kIOReturnNotReady || tries == 40) break;
         IOSleep(250);
     }
+#endif
     char line[160];
     PaganiText t;
     pagani_text_start(&t, line, sizeof line);
     pagani_text_str(&t, "[adsp] ipcc intid=");
     pagani_text_udec(&t, kIpccIntid);
     pagani_text_kx(&t, "attach", rc);
+#if !defined(PAGANI_ADSP_DARWIN24)
     pagani_text_kx(&t, "readback", readback);
     pagani_text_kx(&t, "router", router);
+#endif
     trace(line);
     if (rc != kIOReturnSuccess) return -19;
     // Only the LPASS SMP2P and GLINK signals: the AOP's receive signal stays off (the GPU driver polls its QMP replies).
@@ -238,7 +282,11 @@ void quietDoorbells()
     if (!__atomic_exchange_n(&gIrqAttached, 0u, __ATOMIC_ACQ_REL)) return;
     wr(gIpcc, kIpccRecvDisable, PaganiAdspIpccClientLpass << 16 | PaganiAdspSignalSmp2p);
     wr(gIpcc, kIpccRecvDisable, PaganiAdspIpccClientLpass << 16 | PaganiAdspSignalGlink);
+#if defined(PAGANI_ADSP_DARWIN24)
+    if (releaseIpccInterrupt() != kIOReturnSuccess) trace("[adsp] IPCC unregister pending");
+#else
     armcpu_spi_disable(kIpccIntid);
+#endif
 }
 void opSurvey(void *, PaganiAdspSurvey *out)
 {

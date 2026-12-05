@@ -5,6 +5,10 @@
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/version.h>
+#if VERSION_MAJOR >= 24
+#include <IOKit/IOInterruptController.h>
+#include <IOKit/IOPlatformExpert.h>
+#endif
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
@@ -237,12 +241,21 @@ static bool gRemoteGic = false; // sheng-smp-gic=1: the boot CPU prepares a new 
 // then enabled. The handler runs in the primary interrupt context, before the EOI, and must clear a level source.
 // An SPI without a handler is counted and disabled instead of being acknowledged forever.
 enum { kFirstSpi = 32, kEndSpi = 1020 };
-enum { kSpiFree, kSpiConfiguring, kSpiAttached };
+enum { kSpiFree, kSpiConfiguring, kSpiAttached, kSpiNative, kSpiRetiring };
 struct ArmCpuSpi {
   unsigned state;
   void (*handler) (void *);
   void *context;
   uint64_t count;
+#if VERSION_MAJOR >= 24
+  IOInterruptHandler action;
+  IOService *nub;
+  void *target;
+  int source;
+  bool enabled;
+  // A GIC INTID is active on at most one CPU. These never reset on reuse.
+  uint64_t started, finished;
+#endif
 };
 static ArmCpuSpi gSpi[kEndSpi - kFirstSpi];
 
@@ -252,6 +265,10 @@ static ArmCpuSpi *attachedSpi (uint32_t intid)
   ArmCpuSpi *spi = &gSpi[intid - kFirstSpi];
   return __atomic_load_n (&spi->state, __ATOMIC_ACQUIRE) == kSpiAttached ? spi : nullptr;
 }
+
+#if VERSION_MAJOR >= 24
+static bool publishGicController (IOService *provider);
+#endif
 
 static uint64_t gBootAffinity = 0;
 extern "C" {
@@ -1013,6 +1030,9 @@ bool ArmCpu::start (IOService *provider)
   if (status != KERN_SUCCESS) { panic ("ArmCpu: CPU %u registration failed: %d", logicalId, status); }
   armcpu_registered = 1;
   if (!bootInitialized) { initCPU (true); }
+#if VERSION_MAJOR >= 24
+  if (!skipGic && !publishGicController (this)) { IOLog ("ArmCpu: GIC peripheral interrupt controller unavailable\n"); }
+#endif
   idleStart ();   // pagani-idle: probe and self-test on this CPU while the secondaries are still off
   registerService ();
 #if VERSION_MAJOR >= 24
@@ -1162,6 +1182,23 @@ static bool dispatchPeripheralSpi (uint32_t intid)
     // An already pending interrupt may race the final enable on another CPU.
     IOInterruptState state = IOSimpleLockLockDisableInterrupt (gSpiLock);
     spi = attachedSpi (intid);
+#if VERSION_MAJOR >= 24
+    ArmCpuSpi *slot = &gSpi[intid - kFirstSpi];
+    unsigned owner = __atomic_load_n (&slot->state, __ATOMIC_ACQUIRE);
+    if (owner == kSpiNative && slot->enabled) {
+      ++slot->started;
+      IOSimpleLockUnlockEnableInterrupt (gSpiLock, state);
+      __atomic_store_n (&armcpu_irq_phase, 7u, __ATOMIC_RELAXED);
+      slot->action (slot->target, slot->context, slot->nub, slot->source);
+      __atomic_fetch_add (&slot->finished, 1, __ATOMIC_RELEASE);
+      return true;
+    }
+    // An acknowledged interrupt may reach us after disable or during teardown.
+    if (owner == kSpiNative || owner == kSpiRetiring) {
+      IOSimpleLockUnlockEnableInterrupt (gSpiLock, state);
+      return true;
+    }
+#endif
     if (!spi) {
       __atomic_add_fetch (&armcpu_spi_unhandled, 1, __ATOMIC_RELAXED);
       __atomic_store_n (&armcpu_spi_unhandled_id, intid, __ATOMIC_RELAXED);
@@ -1403,6 +1440,18 @@ const OSSymbol *ArmCpu::getCPUName (void)
   return cpuName;
 }
 
+static IOReturn decodeGicSpi (const void *bytes, uint32_t *intid, bool *edge)
+{
+  uint32_t cells[3];
+  memcpy (cells, bytes, sizeof (cells));
+  if (cells[0] != 0 || cells[1] >= kEndSpi - kFirstSpi || (cells[2] != 1 && cells[2] != 4)) {
+    return kIOReturnUnsupported;
+  }
+  *intid = kFirstSpi + cells[1];
+  *edge = cells[2] == 1;
+  return kIOReturnSuccess;
+}
+
 // Resolve one GICv3 SPI from an ADT device. The board encodes three native-endian
 // cells per interrupt and resolves interrupt-parent when generating the ADT.
 extern "C" IOReturn armcpu_spi_resolve (IORegistryEntry *device, unsigned index, uint32_t *intid, bool *edge)
@@ -1422,21 +1471,12 @@ extern "C" IOReturn armcpu_spi_resolve (IORegistryEntry *device, unsigned index,
                  width && width->isEqualTo (&three, sizeof (three));
   controller->release ();
   if (!matches) { return kIOReturnUnsupported; }
-  uint32_t cells[3];
-  memcpy (cells, static_cast<const uint8_t *> (interrupts->getBytesNoCopy ()) + index * specSize, specSize);
-  if (cells[0] != 0 || cells[1] >= kEndSpi - kFirstSpi || (cells[2] != 1 && cells[2] != 4)) {
-    return kIOReturnUnsupported;
-  }
-  *intid = kFirstSpi + cells[1];
-  *edge = cells[2] == 1;
-  return kIOReturnSuccess;
+  return decodeGicSpi (static_cast<const uint8_t *> (interrupts->getBytesNoCopy ()) + index * specSize, intid, edge);
 }
 
-// Readback after configuration: bit 0 group 1, bit 1 enabled, bit 2 edge, bits 8..15 priority; IROUTER separately.
-extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler) (void *), void *context,
-                                       uint32_t *readback, uint64_t *router)
+static IOReturn claimSpi (uint32_t intid)
 {
-  if (!__atomic_load_n (&armcpu_gic_ready, __ATOMIC_ACQUIRE) || !handler) { return kIOReturnNotReady; }
+  if (!__atomic_load_n (&armcpu_gic_ready, __ATOMIC_ACQUIRE)) { return kIOReturnNotReady; }
   const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
   if (intid < kFirstSpi || intid >= kEndSpi || intid >= interrupts) { return kIOReturnBadArgument; }
   if (gSpiIpi && intid >= kIpiSpiBase && intid < kIpiSpiBase + ARMCPU_SMP_SLOTS) { return kIOReturnExclusiveAccess; }
@@ -1450,12 +1490,33 @@ extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler
     __atomic_store_n (&spi->state, static_cast<unsigned> (kSpiFree), __ATOMIC_RELEASE);
     return kIOReturnTimeout;
   }
-  IOInterruptState state = IOSimpleLockLockDisableInterrupt (gSpiLock);
+  return kIOReturnSuccess;
+}
+
+// Called with the distributor lock held and the line masked.
+static void configureSpi (uint32_t intid, bool edge)
+{
+  const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
   write32 (gDist, 0x80 + word, read32 (gDist, 0x80 + word) | bit); // IGROUPR: group 1 (RAZ/WI if secure owns it)
   *reinterpret_cast<volatile uint8_t *> (gDist + 0x400 + intid) = 0xa0;
   const unsigned cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2 + 1;
   write32 (gDist, cfg, (read32 (gDist, cfg) & ~(1U << shift)) | ((edge ? 1U : 0U) << shift));
   *reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid) = gBootAffinity;
+  __asm__ volatile ("dsb sy" ::: "memory");
+}
+
+// The original C ABI enables the line on attach and keeps the claim for its lifetime.
+extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler) (void *), void *context,
+                                       uint32_t *readback, uint64_t *router)
+{
+  if (!handler) { return kIOReturnNotReady; }
+  IOReturn rc = claimSpi (intid);
+  if (rc != kIOReturnSuccess) { return rc; }
+  ArmCpuSpi *spi = &gSpi[intid - kFirstSpi];
+  IOInterruptState state = IOSimpleLockLockDisableInterrupt (gSpiLock);
+  configureSpi (intid, edge);
+  const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
+  const unsigned cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2 + 1;
   spi->handler = handler;
   spi->context = context;
   __asm__ volatile ("dsb sy" ::: "memory");
@@ -1512,3 +1573,143 @@ extern "C" IOReturn armcpu_spi_enable (uint32_t intid)
 {
   return spiGate (intid, true);
 }
+
+#if VERSION_MAJOR >= 24
+// IOService caches the complete three-cell specifier on the client. The base
+// IOInterruptController instead treats its first word as a flat vector number.
+class PaganiGicInterruptController : public IOInterruptController {
+  OSDeclareDefaultStructors (PaganiGicInterruptController)
+  enum Operation { kEnable, kDisable, kPend, kUnregister };
+  IOReturn resolve (IOService *nub, int source, uint32_t *intid, bool *edge);
+  IOReturn change (IOService *nub, int source, Operation op);
+public:
+  IOReturn getInterruptType (IOService *nub, int source, int *type) override;
+  IOReturn registerInterrupt (IOService *nub, int source, void *target, IOInterruptHandler handler, void *refCon) override;
+  IOReturn unregisterInterrupt (IOService *nub, int source) override { return change (nub, source, kUnregister); }
+  IOReturn enableInterrupt (IOService *nub, int source) override { return change (nub, source, kEnable); }
+  IOReturn disableInterrupt (IOService *nub, int source) override { return change (nub, source, kDisable); }
+  IOReturn causeInterrupt (IOService *nub, int source) override { return change (nub, source, kPend); }
+};
+
+OSDefineMetaClassAndStructors (PaganiGicInterruptController, IOInterruptController)
+
+IOReturn PaganiGicInterruptController::resolve (IOService *nub, int source, uint32_t *intid, bool *edge)
+{
+  if (!nub || !nub->_interruptSources || source < 0 || source >= nub->_numInterruptSources) { return kIOReturnNoInterrupt; }
+  const IOInterruptSource &route = nub->_interruptSources[source];
+  if (route.interruptController != this || !route.vectorData || route.vectorData->getLength () != 3 * sizeof (uint32_t)) {
+    return kIOReturnBadArgument;
+  }
+  return decodeGicSpi (route.vectorData->getBytesNoCopy (), intid, edge);
+}
+
+IOReturn PaganiGicInterruptController::getInterruptType (IOService *nub, int source, int *type)
+{
+  if (!type) { return kIOReturnBadArgument; }
+  uint32_t intid;
+  bool edge;
+  IOReturn rc = resolve (nub, source, &intid, &edge);
+  if (rc == kIOReturnSuccess) { *type = edge ? kIOInterruptTypeEdge : kIOInterruptTypeLevel; }
+  return rc;
+}
+
+IOReturn PaganiGicInterruptController::registerInterrupt (IOService *nub, int source, void *target,
+                                                         IOInterruptHandler handler, void *refCon)
+{
+  if (!handler) { return kIOReturnBadArgument; }
+  uint32_t intid;
+  bool edge;
+  IOReturn rc = resolve (nub, source, &intid, &edge);
+  if (rc != kIOReturnSuccess) { return rc; }
+  rc = claimSpi (intid);
+  if (rc != kIOReturnSuccess) { return rc; }
+  ArmCpuSpi *slot = &gSpi[intid - kFirstSpi];
+  IOInterruptState state = IOSimpleLockLockDisableInterrupt (gSpiLock);
+  configureSpi (intid, edge);
+  slot->action = handler;
+  slot->target = target;
+  slot->context = refCon;
+  slot->nub = nub;
+  slot->source = source;
+  slot->enabled = false;
+  __atomic_store_n (&slot->state, static_cast<unsigned> (kSpiNative), __ATOMIC_RELEASE);
+  IOSimpleLockUnlockEnableInterrupt (gSpiLock, state);
+  return kIOReturnSuccess;
+}
+
+IOReturn PaganiGicInterruptController::change (IOService *nub, int source, Operation op)
+{
+  uint32_t intid;
+  bool edge;
+  IOReturn rc = resolve (nub, source, &intid, &edge);
+  if (rc != kIOReturnSuccess) { return rc; }
+  const bool inInterrupt = ml_at_interrupt_context ();
+  if (op == kUnregister && inInterrupt) { return kIOReturnNotPermitted; }
+  const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
+  ArmCpuSpi *slot = &gSpi[intid - kFirstSpi];
+  IOInterruptState state = IOSimpleLockLockDisableInterrupt (gSpiLock);
+  if (__atomic_load_n (&slot->state, __ATOMIC_ACQUIRE) != kSpiNative || slot->nub != nub || slot->source != source) {
+    IOSimpleLockUnlockEnableInterrupt (gSpiLock, state);
+    return kIOReturnNoInterrupt;
+  }
+  const uint64_t started = slot->started;
+  if (op == kEnable || op == kPend) {
+    if (op == kEnable) { slot->enabled = true; }
+    __asm__ volatile ("dsb sy" ::: "memory");
+    write32 (gDist, (op == kEnable ? 0x100 : 0x200) + word, bit);
+  } else {
+    slot->enabled = false;
+    if (op == kUnregister) { __atomic_store_n (&slot->state, static_cast<unsigned> (kSpiRetiring), __ATOMIC_RELEASE); }
+    write32 (gDist, 0x180 + word, bit);
+  }
+  __asm__ volatile ("dsb sy" ::: "memory");
+  IOSimpleLockUnlockEnableInterrupt (gSpiLock, state);
+  if (op == kEnable || op == kPend) { return kIOReturnSuccess; }
+
+  bool quiet = waitClear (gDist, 0, 1U << 31);
+  if (!inInterrupt) {
+    while (__atomic_load_n (&slot->finished, __ATOMIC_ACQUIRE) < started) { IOSleep (1); }
+  }
+  if (op == kUnregister) {
+    // The boot core may already hold the IAR but not have entered dispatch.
+    // Wait for EOIR before giving this INTID to another driver.
+    quiet = quiet && waitClear (gDist, 0x300 + word, bit);
+    state = IOSimpleLockLockDisableInterrupt (gSpiLock);
+    if (quiet) {
+      write32 (gDist, 0x280 + word, bit); // clear stale pending edge while masked
+      __asm__ volatile ("dsb sy" ::: "memory");
+      slot->action = nullptr;
+      slot->target = slot->context = nullptr;
+      slot->nub = nullptr;
+    }
+    __atomic_store_n (&slot->state, static_cast<unsigned> (quiet ? kSpiFree : kSpiNative), __ATOMIC_RELEASE);
+    IOSimpleLockUnlockEnableInterrupt (gSpiLock, state);
+  }
+  return quiet ? kIOReturnSuccess : kIOReturnTimeout;
+}
+
+static bool publishGicController (IOService *provider)
+{
+  IORegistryEntry *node = IORegistryEntry::fromPath ("IODeviceTree:/arm-io/intc");
+  if (!node) { return false; }
+  const uint32_t zero = 0;
+  OSData *handle = OSDynamicCast (OSData, node->getProperty ("AAPL,phandle"));
+  const OSSymbol *name = handle && handle->getLength () == sizeof (zero) && !handle->isEqualTo (&zero, sizeof (zero))
+                       ? IODTInterruptControllerName (node) : nullptr;
+  node->release ();
+  if (!name) { return false; }
+  auto *controller = new PaganiGicInterruptController;
+  bool published = false;
+  if (controller && controller->init () && controller->attach (provider)) {
+    if (controller->start (provider)) {
+      published = provider->getPlatform ()->registerInterruptController (const_cast<OSSymbol *> (name), controller) == kIOReturnSuccess;
+      if (published) { controller->registerService (); }
+      else { controller->stop (provider); }
+    }
+    if (!published) { controller->detach (provider); }
+  }
+  OSSafeReleaseNULL (controller);
+  name->release ();
+  return published;
+}
+#endif
