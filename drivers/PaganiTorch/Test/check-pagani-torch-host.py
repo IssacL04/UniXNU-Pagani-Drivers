@@ -79,6 +79,7 @@ def check_gestalt():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--darwin24', action='store_true', help='test the PMIC driver selected by 22H384')
     parser.add_argument('--tree', type=Path, help='also build the kernel archive with this tree\'s compile records (read only) and the plug-in')
     args = parser.parse_args()
     cc = os.environ.get('CC', 'cc')
@@ -92,18 +93,22 @@ def main():
             run([cc, *SANITIZE, *(str(SOURCE / s) for s in sources), '-o', str(exe)])
             out = run([str(exe)]).strip()
             print(out.splitlines()[-1] if out else f'{test}: no output')
-        for name, define in (('plugin', []), ('plugin-no-method', ['-DNO_METHOD']), ('plugin-no-key', ['-DNO_KEY', '-DPGT_PLUGIN_KEY_SYMBOL="kNoSuchSymbolAnywhere"'])):
+        plugin_tests = (('plugin', []), ('plugin-no-method', ['-DNO_METHOD']), ('plugin-no-key', ['-DNO_KEY', '-DPGT_PLUGIN_KEY_SYMBOL="kNoSuchSymbolAnywhere"']))
+        for name, define in (() if args.darwin24 else plugin_tests):
             exe = tmp / name
             run([cc, *OBJC, *define, str(SOURCE / 'Test/plugin.m'), str(SOURCE / 'ios/TorchPlugin.m'), '-o', str(exe)])
             out = run([str(exe)]).strip()
             print(out.splitlines()[-1] if out else f'{name}: no output')
         check_arguments()
-        check_gestalt()
+        if not args.darwin24:
+            check_gestalt()
         if args.tree:
-            out = run([sys.executable, '-B', str(SOURCE / 'scripts/build-pagani-torch.py'), '--tree', str(args.tree), '--out', str(tmp / 'kernel')])
+            out = run([sys.executable, '-B', str(SOURCE / 'scripts/build-pagani-torch.py'), '--tree', str(args.tree), '--out', str(tmp / 'kernel'),
+                       *(['--darwin24'] if args.darwin24 else [])])
             print(out.strip())
-            out = run([sys.executable, '-B', str(SOURCE / 'scripts/build-pagani-torch-plugin.py'), '--out', str(tmp / 'plugin-out')])
-            print(out.strip())
+            if not args.darwin24:
+                out = run([sys.executable, '-B', str(SOURCE / 'scripts/build-pagani-torch-plugin.py'), '--out', str(tmp / 'plugin-out')])
+                print(out.strip())
     print('PASS PaganiTorch host checks')
 
 

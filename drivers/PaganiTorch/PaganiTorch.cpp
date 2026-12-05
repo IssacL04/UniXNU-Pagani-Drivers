@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, UniXNU contributors. All rights reserved.
-// Kernel side of PaganiTorch (PaganiTorch.h, README.md), in the manner of PaganiHaptics.cpp. pagani_torch_start (Stage7Probe, after the
-// vibrator start) reads its boot arguments and returns at once without them. Otherwise it allocates the core, registers the sysctl, starts
-// one kernel thread, "pagani-torch", and returns. The thread maps the SPMI arbiter's core, ownership and EE 0 observer windows (read only
-// uses), runs the core's discovery/identity/dump and, in mode 1, its initialization (TorchCore.c), which maps exactly one RW channel page
-// (the flash module's APID, chnls + 0x1000 x APID) after the identity and ownership checks. Then it serves requests and, while the LED is
-// on, polls the fault registers and the deadline. All register access is on that thread. Nothing waits on the boot; a dry run, a refusal
-// or a fault releases the windows and ends the thread, and every call then returns -19. Every step is a "[torch]" line in the boot log
-// (BootProgress ramoops U records, pagani-ramoops=1) and a word in pagani_torch_status.
+// Stage7Probe (21H461) or ArmDTPlatform (22H384) starts the PM8550 worker when the boot arguments request it.
+// The worker maps the SPMI core, configuration and observer windows and checks peripheral identity and ownership.
+// A read-only probe releases its mappings and exits. Active mode configures the two torch channels and publishes
+// the sysctl once the device can accept requests. Only this worker programs the peripheral and polls its fault bits
+// and auto-off deadline. The last result survives in pagani_torch_status when the worker exits.
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -47,7 +44,6 @@ struct Window {
     uint32_t size;
 };
 Window gCoreWin, gCnfgWin, gObsWin, gChanWin;
-PgtCore *gTorch;
 PgtConfig gConfig;
 PgtSpmiIo gIo;
 PgtOps gOps;
@@ -155,25 +151,26 @@ void waitMs(uint32_t ms)
     __atomic_exchange_n(&gPending, 0u, __ATOMIC_ACQ_REL);
 }
 
-void exportStatus()
+void exportStatus(PgtCore &torch)
 {
     int32_t words[16];
-    pgt_core_export(gTorch, words);
+    pgt_core_export(&torch, words);
     for (unsigned i = 0; i < 16; ++i) pagani_torch_status[i] = words[i];
 }
 
-void serveRequest(uint32_t &served)
+void serveRequest(PgtCore &torch, uint32_t &served)
 {
     const uint32_t seq = __atomic_load_n(&gRequest, __ATOMIC_ACQUIRE);
     if (seq == served) return;
     served = seq;
-    const int rc = pgt_core_set(gTorch, __atomic_load_n(&gLevel, __ATOMIC_RELAXED), 0, gWho);
+    const int rc = pgt_core_set(&torch, __atomic_load_n(&gLevel, __ATOMIC_RELAXED), 0, gWho);
     __atomic_store_n(&gAnswer, rc, __ATOMIC_RELAXED);
     __atomic_store_n(&gAnswered, seq, __ATOMIC_RELEASE);
 }
 
 void torchThread(void *, wait_result_t)
 {
+    PgtCore torch = {};
     thread_set_thread_name(current_thread(), "pagani-torch");
     if (!mapOne(gCoreWin, PAGANI_TORCH_SPMI_CORE, PAGANI_TORCH_SPMI_CORE_SZ) ||
         !mapOne(gCnfgWin, PAGANI_TORCH_SPMI_CNFG, PAGANI_TORCH_SPMI_CNFG_SZ) ||
@@ -183,31 +180,39 @@ void torchThread(void *, wait_result_t)
         trace("[torch] FAIL spmi windows not mapped: torch off");
         return;
     }
-    const int rc = pgt_core_init(gTorch, &gConfig, &gOps, &gIo);
-    exportStatus();
+    const int rc = pgt_core_init(&torch, &gConfig, &gOps, &gIo);
+    exportStatus(torch);
     if (rc) {   // 1: the dry run's log is out; negative: refused or failed (logged by the core)
         unmapAll();
         trace(rc == 1 ? "[torch] dry run done: nothing written, torch off" : "[torch] off");
         return;
     }
+    gCaller = IOLockAlloc();
+    if (!gCaller) {
+        unmapAll();
+        pagani_torch_status[0] = -7;
+        trace("[torch] FAIL no caller lock: torch off");
+        return;
+    }
     __atomic_store_n(&gReady, 1u, __ATOMIC_RELEASE);
-    if (gTestMs) pgt_core_set(gTorch, PGT_LEVEL_MAX, gTestMs, "test");
+    pagani_torch_sysctl_register();
+    if (gTestMs) pgt_core_set(&torch, PGT_LEVEL_MAX, gTestMs, "test");
     uint32_t served = 0;
-    uint32_t sleep = pgt_core_poll(gTorch);
-    exportStatus();
+    uint32_t sleep = pgt_core_poll(&torch);
+    exportStatus(torch);
     for (;;) {
-        if (gTorch->state == PGT_ST_FAULT) {   // stopped by the core; off until reboot
+        if (torch.state == PGT_ST_FAULT) {   // stopped by the core; off until reboot
             __atomic_store_n(&gReady, 0u, __ATOMIC_RELEASE);
-            serveRequest(served);              // a caller still waiting gets the fault, not the timeout
-            exportStatus();
+            serveRequest(torch, served);              // a caller still waiting gets the fault, not the timeout
+            exportStatus(torch);
             unmapAll();
             trace("[torch] off after a fault");
             return;
         }
         waitMs(sleep ? sleep : kIdleMs);
-        serveRequest(served);
-        sleep = pgt_core_poll(gTorch);
-        exportStatus();
+        serveRequest(torch, served);
+        sleep = pgt_core_poll(&torch);
+        exportStatus(torch);
     }
 }
 }  // namespace
@@ -215,21 +220,18 @@ void torchThread(void *, wait_result_t)
 extern "C" void pagani_torch_start(void)
 {
     const unsigned mode = argument("pagani-torch", 0);
+#if !defined(PAGANI_TORCH_KERNEL_ONLY)
     // The iOS switch first (TorchIos.h, PaganiTorchIos.cpp): it only plans here, the nodes come just before launchd.
     pagani_torch_ios_plan(argument("pagani-torch-ios", 0), mode);
-    if (!pgt_config_make(&gConfig, mode, PAGANI_TORCH_SPMI_EE, uint16_t(PAGANI_TORCH_SID << 8 | PAGANI_TORCH_PID), PAGANI_TORCH_CHANNELS,
+#endif
+    PgtConfig config;
+    if (!pgt_config_make(&config, mode, PAGANI_TORCH_SPMI_EE, uint16_t(PAGANI_TORCH_SID << 8 | PAGANI_TORCH_PID), PAGANI_TORCH_CHANNELS,
                          PAGANI_TORCH_HARD_MA, argument("pagani-torch-max-ma", 0), argument("pagani-torch-log", 1)))
         return;
     if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL)) return;
+    gConfig = config;
     pagani_torch_status[0] = 1;
     gTestMs = mode == PGT_MODE_ON ? pgt_test_ms(argument("pagani-torch-test", 0)) : 0;
-    gCaller = IOLockAlloc();
-    gTorch = static_cast<PgtCore *>(IOMallocZero(sizeof(PgtCore)));
-    if (!gCaller || !gTorch) {
-        pagani_torch_status[0] = -7;
-        trace("[torch] FAIL no memory: torch off");
-        return;
-    }
     gIo = {nullptr, ioCore, ioCnfg, ioObsRead, ioObsWrite, ioMapChannel, ioChanRead, ioChanWrite, ioDelay};
     gOps = {nullptr, opNow, opTrace};
     char line[160];
@@ -243,7 +245,6 @@ extern "C" void pagani_torch_start(void)
     pgt_text_kd(&t, "log", gConfig.log);
     pgt_text_kd(&t, "test_ms", gTestMs);
     trace(line);
-    if (mode == PGT_MODE_ON) pagani_torch_sysctl_register();
     thread_t thread = nullptr;
     if (kernel_thread_start(torchThread, nullptr, &thread) != KERN_SUCCESS) {
         pagani_torch_status[0] = -6;

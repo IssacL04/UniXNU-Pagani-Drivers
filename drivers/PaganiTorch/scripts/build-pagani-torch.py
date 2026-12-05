@@ -12,7 +12,7 @@ a static initializer, so a kernel without pagani-torch-ios has no such classes. 
 
 Linking: with --append-to ARCHIVE (the device's recipe passes build/adreno830/libAdreno830.a, which the kernel link force-loads) the
 objects also go into that archive, checked for strong symbols defined twice, so no link setting changes. Without it, link
-build/pagani-torch/libPaganiTorch.a with -force_load (CONFIG_XNU_EXTRA_LD_ARCHIVES).
+build/pagani-torch/libPaganiTorch.a with -force_load (CONFIG_XNU_EXTRA_LD_ARCHIVES). For Darwin 24, ArmDTPlatform links the standalone PMIC driver and its BSD control.
 
   build-pagani-torch.py [--tree TREE] [--source DIR] [--out DIR] [--append-to ARCHIVE]
 
@@ -25,6 +25,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -40,9 +41,10 @@ WARNINGS = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-de
             '-Wno-shorten-64-to-32']
 INITIALIZER = '__GLOBAL__sub_I_PaganiTorchIos.cpp'
 REQUIRED = ['_pagani_torch_start', '_pagani_torch_status', '_pagani_torch_set', '_pagani_torch_request', '_pagani_torch_level',
-            '_pagani_torch_sysctl_register', '_pagani_torch_ios_plan', '_pagani_torch_ios_commit', '_pagani_torch_ios_status',
-            '_pgt_core_init', '_pgt_core_set', '_pgt_core_poll', '_pgt_spmi_write', '_pgt_spmi_emergency_stop', '_pgt_ios_plan', '_pgt_ios_final',
-            INITIALIZER]
+            '_pagani_torch_sysctl_register', '_pgt_core_init', '_pgt_core_set', '_pgt_core_poll', '_pgt_spmi_write',
+            '_pgt_spmi_emergency_stop']
+CAMERA_REQUIRED = ['_pagani_torch_ios_plan', '_pagani_torch_ios_commit', '_pagani_torch_ios_status', '_pgt_ios_plan',
+                   '_pgt_ios_final', INITIALIZER]
 # Default for a kernel without BootProgress (weak, the real one wins).
 WEAK = ['_boot_progress_trace']
 # What the archive may take from the kernel besides IOKit/libkern C++ symbols: anything else is a typo or a dependency to review.
@@ -115,20 +117,20 @@ def sections(obj):
     return result
 
 
-def audit(obj):
-    """ARM64 MH_OBJECT for iOS, minimum 17.0."""
+def audit(obj, darwin24):
+    """Require the selected iOS kernel ABI and deployment target."""
     data = obj.read_bytes()
-    magic, cpu, _, kind, count, _ = struct.unpack_from('<6I', data)
-    if (magic, cpu, kind) != (0xfeedfacf, 0x100000c, 1):
-        fail(f'{obj}: not an ARM64 Mach-O object')
+    magic, cpu, subtype, kind, count, _ = struct.unpack_from('<6I', data)
+    if (magic, cpu, subtype, kind) != (0xfeedfacf, 0x100000c, 0xc0000002 if darwin24 else 0, 1):
+        fail(f'{obj}: unexpected Mach-O CPU subtype or object type')
     offset, version = 32, None
     for _ in range(count):
         cmd, size = struct.unpack_from('<II', data, offset)
         if cmd == 0x32:
             version = struct.unpack_from('<II', data, offset + 8)
         offset += size
-    if version != (2, 0x110000):
-        fail(f'{obj}: LC_BUILD_VERSION {version} is not iOS 17.0')
+    if version != (2, 0x120000 if darwin24 else 0x110000):
+        fail(f'{obj}: LC_BUILD_VERSION {version} does not match the selected iOS target')
 
 
 def tool(name):
@@ -147,7 +149,7 @@ def text(obj):
     return obj.read_bytes()[fileoff:fileoff + length]
 
 
-def compile_one(record, source, obj, extra):
+def compile_one(record, source, obj, extra, darwin24):
     obj.parent.mkdir(parents=True, exist_ok=True)
     obj.unlink(missing_ok=True)
     result = subprocess.run(command(record, source, obj, extra), cwd=record['directory'], capture_output=True, text=True)
@@ -156,7 +158,7 @@ def compile_one(record, source, obj, extra):
         fail(f'{source}:\n{output[-6000:]}')
     if 'warning:' in output:
         fail(f'{source} compiled with warnings:\n{output[-6000:]}')
-    audit(obj)
+    audit(obj, darwin24)
     return obj
 
 
@@ -178,6 +180,20 @@ def symbols(paths):
     return defined, undefined - set(defined)
 
 
+def unused_ptrauth_labels(objects):
+    """LLVM can emit weak labels for signed pointers whose relocations name the actual symbol."""
+    labels, referenced = set(), set()
+    for obj in objects:
+        table = subprocess.check_output(['xcrun', 'nm', '-m', obj], text=True)
+        relocations = subprocess.check_output(['xcrun', 'otool', '-rvI', obj], text=True)
+        targets = set(re.findall(r'[\w.$]+', relocations))
+        for label in re.findall(r'\(undefined\) weak external (l\w+\.ptrauth)$', table, re.M):
+            if label[1:-len('.ptrauth')] in targets:
+                labels.add(label)
+        referenced.update(targets)
+    return labels - referenced
+
+
 def strong_per_member(archive):
     output = subprocess.run(['xcrun', 'nm', '-m', str(archive)], check=True, capture_output=True, text=True).stdout
     member, owners = None, {}
@@ -186,7 +202,7 @@ def strong_per_member(archive):
         if header:
             member = header.group(1)
             continue
-        match = re.search(r'\((?:__\w+,[^)]+|absolute)\) (weak )?(?:private )?external (?:\[[^\]]*\] )*'
+        match = re.search(r'\((?:__\w+,[^)]+|absolute|common)\) (weak )?(?:private )?external (?:\[[^\]]*\] )*'
                           r'(?:automatically hidden )?(\S+)', line)
         if match and not match.group(1):
             owners.setdefault(match.group(2), set()).add(member)
@@ -198,45 +214,57 @@ def main():
     parser.add_argument('--tree', type=Path, default=Path.cwd(), help='UniXNU build tree (default: the working directory)')
     parser.add_argument('--source', type=Path, default=SOURCE, help='PaganiTorch sources (default: this directory)')
     parser.add_argument('--out', type=Path, help='output directory (default: TREE/build/pagani-torch)')
-    parser.add_argument('--append-to', type=Path, help='also add the objects to this archive (libAdreno830.a)')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--darwin24', action='store_true', help='build the native PM8550 driver and BSD control for 22H384')
+    mode.add_argument('--append-to', type=Path, help='also add the objects to this archive (libAdreno830.a)')
     args = parser.parse_args()
     tree, source = args.tree.resolve(), args.source.resolve()
     if not (tree / RECORD_DIR).is_dir():
         fail(f'{tree} has no XNU compile records ({RECORD_DIR}); run the UniXNU kernel step first')
-    missing = [name for name in C_SOURCES + CXX_SOURCES + [STAGED] + HEADERS if not (source / name).is_file()]
+    c_sources = [name for name in C_SOURCES if name != 'TorchIos.c'] if args.darwin24 else C_SOURCES
+    sources = c_sources + CXX_SOURCES + ([] if args.darwin24 else [STAGED])
+    missing = [name for name in sources + HEADERS if not (source / name).is_file()]
     if missing:
         fail('missing sources: ' + ', '.join(missing))
     out = (args.out or tree / 'build/pagani-torch').resolve()
     shutil.rmtree(out / 'obj', ignore_errors=True)
     out.mkdir(parents=True, exist_ok=True)
     cxx_record, c_record = load_record(tree, CXX_RECORD), load_record(tree, C_RECORD)
-    extra = ['-I', str(source), '-I', str(tree / '.cache/xnu-work/osfmk'), '-mgeneral-regs-only'] + WARNINGS
-    objects = [compile_one(c_record, source / name, out / 'obj' / (Path(name).stem + '.torch.o'), extra) for name in C_SOURCES]
-    objects += [compile_one(cxx_record, source / name, out / 'obj' / (Path(name).stem + '.torch.o'), extra) for name in CXX_SOURCES]
+    extra = ['-I', str(source), '-I', str(tree / '.cache/xnu-work/osfmk'), '-mgeneral-regs-only', '-Wno-unknown-warning-option'] + WARNINGS
+    if args.darwin24:
+        extra.append('-DPAGANI_TORCH_KERNEL_ONLY=1')
+    objects = [compile_one(c_record, source / name, out / 'obj' / (Path(name).stem + '.torch.o'), extra, args.darwin24) for name in c_sources]
+    objects += [compile_one(cxx_record, source / name, out / 'obj' / (Path(name).stem + '.torch.o'), extra, args.darwin24) for name in CXX_SOURCES]
     for obj in objects:
         if any(sect == '__mod_init_func' for _, sect in sections(obj)):
             fail(f'{obj.name} has a static initializer; only {STAGED} may (registered late by pagani_torch_ios_commit)')
-    service = compile_one(cxx_record, source / STAGED, out / 'obj/PaganiTorchIos.torch.o', extra)
-    late = out / 'obj/PaganiTorchIos.torch.late.o'
-    late.unlink(missing_ok=True)
-    subprocess.run([tool('llvm-objcopy'), '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=' + INITIALIZER, str(service),
-                    str(late)], check=True)
-    if text(service) != text(late) or any(sect == '__mod_init_func' for _, sect in sections(late)):
-        fail('staging the class initializer changed its instructions or kept __mod_init_func')
-    objects.append(late)
+    if not args.darwin24:
+        service = compile_one(cxx_record, source / STAGED, out / 'obj/PaganiTorchIos.torch.o', extra, False)
+        late = out / 'obj/PaganiTorchIos.torch.late.o'
+        late.unlink(missing_ok=True)
+        subprocess.run([tool('llvm-objcopy'), '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=' + INITIALIZER, str(service),
+                        str(late)], check=True)
+        if text(service) != text(late) or any(sect == '__mod_init_func' for _, sect in sections(late)):
+            fail('staging the class initializer changed its instructions or kept __mod_init_func')
+        objects.append(late)
     archive = out / 'libPaganiTorch.a'
-    archive.unlink(missing_ok=True)
-    subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *map(str, objects)], check=True)
-    defined, undefined = symbols([archive])
-    problems = [f'{name} not defined' for name in REQUIRED if defined.get(name) != 'strong']
-    problems += [f'{name} must be a weak definition' for name in WEAK if defined.get(name) != 'weak']
-    unexpected = sorted(name for name in undefined if name not in KERNEL_IMPORTS and not name.startswith('__Z'))
-    problems += [f'unexpected kernel import {name}' for name in unexpected]
-    if problems:
-        fail('archive symbol check failed:\n  ' + '\n  '.join(problems))
-    listed = [source / name for name in C_SOURCES + CXX_SOURCES + [STAGED] + HEADERS] + [Path(__file__).resolve()]
-    report = {'archive': str(archive), 'archive_sha256': sha(archive), 'objects': [obj.name for obj in objects],
-              'source_sha256': {p.name: sha(p) for p in listed}, 'weak': WEAK, 'undefined': sorted(undefined)}
+    required = REQUIRED if args.darwin24 else REQUIRED + CAMERA_REQUIRED
+    with tempfile.TemporaryDirectory(dir=out) as temporary:
+        candidate = Path(temporary) / archive.name
+        subprocess.run(['xcrun', 'ar', 'rcs', str(candidate), *map(str, objects)], check=True)
+        defined, undefined = symbols([candidate])
+        unused = unused_ptrauth_labels(objects) if args.darwin24 else set()
+        undefined -= unused
+        problems = [f'{name} not defined' for name in required if defined.get(name) != 'strong']
+        problems += [f'{name} must be a weak definition' for name in WEAK if defined.get(name) != 'weak']
+        unexpected = sorted(name for name in undefined if name not in KERNEL_IMPORTS and not name.startswith('__Z'))
+        problems += [f'unexpected kernel import {name}' for name in unexpected]
+        if problems:
+            fail('archive symbol check failed:\n  ' + '\n  '.join(problems))
+        candidate.replace(archive)
+    listed = [source / name for name in sources + HEADERS] + [Path(__file__).resolve()]
+    report = {'archive': str(archive), 'archive_sha256': sha(archive), 'darwin24': args.darwin24, 'objects': [obj.name for obj in objects],
+              'source_sha256': {p.name: sha(p) for p in listed}, 'weak': WEAK, 'unused_ptrauth_labels': sorted(unused), 'undefined': sorted(undefined)}
     if args.append_to:
         target = args.append_to.resolve()
         if not target.is_file():
@@ -253,7 +281,7 @@ def main():
         report['appended_sha256'] = sha(target)
     (out / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n')
     where = f' and appended to {args.append_to}' if args.append_to else ''
-    print(f'PASS: {len(objects)} objects in {archive}{where} ({len(REQUIRED)} entry points, {len(WEAK)} weak defaults, '
+    print(f'PASS: {len(objects)} objects in {archive}{where} ({len(required)} entry points, {len(WEAK)} weak defaults, '
           f'{len(undefined)} kernel imports)')
 
 

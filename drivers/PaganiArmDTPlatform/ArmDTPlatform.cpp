@@ -32,6 +32,9 @@
 #if defined(XNU_PAGANI_HAPTICS) && XNU_PAGANI_HAPTICS
 #include "PaganiHaptics.h"
 #endif
+#if defined(XNU_PAGANI_TORCH) && XNU_PAGANI_TORCH
+#include "PaganiTorch.h"
+#endif
 
 // Observation counters describe actual published nubs, not started drivers.
 extern "C" {
@@ -420,6 +423,9 @@ bool ArmDTPlatform::start (IOService *provider)
   }
 #if defined(XNU_PAGANI_HAPTICS) && XNU_PAGANI_HAPTICS
   pagani_haptics_start ();
+#endif
+#if defined(XNU_PAGANI_TORCH) && XNU_PAGANI_TORCH
+  pagani_torch_start ();
 #endif
   return true;
 }

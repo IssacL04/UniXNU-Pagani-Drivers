@@ -4,9 +4,7 @@ The OnePlus 13T (PKX110, SM8750) LED torch for iOS: the flash LED module of the 
 module; the phone's LED is on channels 0 and 1) driven from XNU over the SPMI PMIC arbiter v7, with a kernel API, a sysctl and a path from
 the iOS flashlight button that needs no camera.
 
-Status: host checks pass; the kernel archive and the plug-in build with zero warnings; **not yet run on the device**, not wired into the
-tree (diffs in `build-userspace/a830-inputs/torch/integrate`). Default off: without the boot arguments nothing runs, maps, allocates or
-registers.
+The 22H384 build links the PMIC driver and its BSD control through ArmDTPlatform. The default board arguments select a read-only peripheral probe. With active mode selected, the driver publishes the privileged `kern.pagani_torch` control after successful initialization. The camera service and plug-in below target 21H461. Hardware light output and Control Center on 22H384 still need qualification.
 
 ## Sources (facts only, no code copied)
 
