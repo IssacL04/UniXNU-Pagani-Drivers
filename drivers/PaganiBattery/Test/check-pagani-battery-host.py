@@ -108,7 +108,7 @@ def check_decode(exe, tmp):
 
 
 def check_powerd(path):
-    """Every key BatteryProps.c publishes is a whole string of the 21H461 powerd (the binary stays local; nothing of it is kept). The
+    """Every key BatteryProps.c publishes is a whole string of the donor powerd (the binary stays local). The
     adapter's own member names (Watts, AdapterVoltage, Current) are powerd's AdapterDetails pass-through, IOPM.h's names, and our
     diagnostics key is ours."""
     if not path.is_file():
@@ -120,13 +120,14 @@ def check_powerd(path):
     if len(keys) < 20 or missing:
         raise SystemExit(f'FAIL powerd: {len(keys)} keys, not in powerd: {missing}')
     print(f'PASS powerd: {len(keys) - 1} keys are strings of {path.name}')
+    return sorted(k for k in keys if k != 'PaganiBatterySource')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--tree', type=Path, help='also build the kernel archive with this tree\'s compile records')
     parser.add_argument('--powerd', type=Path, default=SOURCE.parents[2] / 'build-userspace/a830-inputs/osmnt-21H461/System/Library/'
-                        'CoreServices/powerd.bundle/powerd', help='21H461 powerd (local, never kept)')
+                        'CoreServices/powerd.bundle/powerd', help='donor powerd (local, never kept)')
     args = parser.parse_args()
     cc = os.environ.get('CC', 'cc')
     with tempfile.TemporaryDirectory() as tmp:

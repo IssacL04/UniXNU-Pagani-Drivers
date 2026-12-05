@@ -5,9 +5,8 @@
 
 Run by the UniXNU kernel step as the PaganiBattery component recipe ("{component}/scripts/build-pagani-battery.py", cwd = the tree).
 The archive holds the portable core (BatteryBattmgr.c, BatteryGauge.c, BatteryI2c.c, BatterySpmi.c, BatteryUsb.c, BatteryCore.c, BatteryProps.c),
-the kernel glue PaganiBattery.cpp and PaganiBatteryService.cpp, whose class initializer is taken out of __mod_init_func and exported
-for the late registration in pagani_battery_start (as PaganiAudio and Stage7Probe stage theirs); no other object may carry a static
-initializer. Kernel code here never uses floating point (-mgeneral-regs-only).
+the kernel glue PaganiBattery.cpp and the PaganiBatteryService.cpp power source. IO13 exports the service initializer for late
+registration in pagani_battery_start. Darwin 24 --builtin keeps the class initializer for normal IOKit matching. Kernel code here never uses floating point (-mgeneral-regs-only).
 
 PaganiAdsp's interface header (PaganiAdsp.h) is found next to this component (../PaganiAdsp), in TREE/drivers/PaganiAdsp or with --adsp;
 the archive then carries weak defaults of its five entry points, which PaganiAdsp's strong ones replace whenever it is linked.
@@ -28,6 +27,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -43,16 +43,16 @@ WARNINGS = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-de
             '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier', '-Wno-sign-conversion',
             '-Wno-shorten-64-to-32']
 INITIALIZER = '__GLOBAL__sub_I_PaganiBatteryService.cpp'
-REQUIRED = ['_pagani_battery_start', '_pagani_battery_status', '_pagani_battery_service_create', '_pagani_battery_service_update',
+REQUIRED = ['_pagani_battery_status', '_pagani_battery_service_update',
             '_pagani_battery_core_init', '_pagani_battery_core_run', '_pagani_bm_receive', '_pagani_gauge_read', '_pagani_bi2c_bringup',
             '_pagani_bi2c_xfer', '_pagani_spmi_survey', '_pagani_spmi_map', '_pagani_usb_step', '_pagani_battery_props',
-            '_pagani_gauge_transfer_allowed', INITIALIZER]
+            '_pagani_gauge_transfer_allowed']
 # Defaults for providers a kernel may lack (BootProgress) and the GCC vote lock word: weak, the real ones or a later user's win (only
 # this driver takes the lock word today; the touch and speaker clock code do not, see BatteryI2c.h).
 WEAK = ['_boot_progress_trace', '_sm8750_gcc_vote_owner', '_pagani_panel_probe_quiet']
 ADSP_WEAK = ['_pagani_adsp_channel', '_pagani_adsp_channel_config', '_pagani_adsp_send', '_pagani_adsp_channel_up', '_pagani_adsp_status']
 # What the archive may take from the kernel besides IOKit/libkern C++ symbols: anything else is a typo or a dependency to review.
-KERNEL_IMPORTS = {'_IOLog', '_IODelay', '_IOSleep', '_IOSimpleLockAlloc', '_IOMalloc_internal', '_IOFree', '_KHEAP_DEFAULT', '_PE_parse_boot_argn',
+KERNEL_IMPORTS = {'_IOLog', '_IODelay', '_IOSleep', '_IOSimpleLockAlloc', '_IOSimpleLockFree', '_IOMalloc_internal', '_IOFree', '_KHEAP_DEFAULT', '_PE_parse_boot_argn',
                   '_absolutetime_to_nanoseconds', '_mach_absolute_time', '_assert_wait_timeout', '_clear_wait', '_current_thread',
                   '_thread_block', '_thread_wakeup_prim', '_kernel_thread_start', '_thread_deallocate', '_thread_set_thread_name',
                   '_memcpy', '_memset', '_bzero', '_g_kernel_kmod_info', '_kOSBooleanTrue', '_kOSBooleanFalse', '_lck_spin_lock',
@@ -112,23 +112,22 @@ def command(record, source, obj, extra):
     return result + extra
 
 
-def audit(obj):
-    """ARM64 MH_OBJECT for iOS, minimum 17.0."""
+def audit(obj, builtin):
     data = obj.read_bytes()
-    magic, cpu, _, kind, count, _ = struct.unpack_from('<6I', data)
-    if (magic, cpu, kind) != (0xfeedfacf, 0x100000c, 1):
-        fail(f'{obj}: not an ARM64 Mach-O object')
+    magic, cpu, subtype, kind, count, _ = struct.unpack_from('<6I', data)
+    if (magic, cpu, subtype, kind) != (0xfeedfacf, 0x100000c, 0xc0000002 if builtin else 0, 1):
+        fail(f'{obj}: unexpected Mach-O CPU subtype or file type')
     offset, version = 32, None
     for _ in range(count):
         cmd, size = struct.unpack_from('<II', data, offset)
         if cmd == 0x32:
             version = struct.unpack_from('<II', data, offset + 8)
         offset += size
-    if version != (2, 0x110000):
-        fail(f'{obj}: LC_BUILD_VERSION {version} is not iOS 17.0')
+    if version != (2, 0x120000 if builtin else 0x110000):
+        fail(f'{obj}: unexpected LC_BUILD_VERSION {version}')
 
 
-def compile_one(record, source, obj, extra):
+def compile_one(record, source, obj, extra, builtin):
     obj.parent.mkdir(parents=True, exist_ok=True)
     obj.unlink(missing_ok=True)
     result = subprocess.run(command(record, source, obj, extra), cwd=record['directory'], capture_output=True, text=True)
@@ -137,7 +136,7 @@ def compile_one(record, source, obj, extra):
         fail(f'{source}:\n{output[-6000:]}')
     if 'warning:' in output:
         fail(f'{source} compiled with warnings:\n{output[-6000:]}')
-    audit(obj)
+    audit(obj, builtin)
     return obj
 
 
@@ -165,14 +164,21 @@ def text(obj):
     return obj.read_bytes()[fileoff:fileoff + length]
 
 
-def symbols(paths):
+def symbols(paths, builtin=False):
     """{name: 'weak'|'strong'} defined and {name} undefined over objects or archives, from nm -m."""
     output = subprocess.run(['xcrun', 'nm', '-m', *map(str, paths)], check=True, capture_output=True, text=True).stdout
     defined, undefined = {}, set()
+    names = {line.split()[-1] for line in output.splitlines() if line.strip()}
     for line in output.splitlines():
         match = re.search(r'\(undefined\) (?:weak )?external (?:\[[^\]]*\] )*(\S+)', line)
         if match:
-            undefined.add(match.group(1))
+            name = match.group(1)
+            # LLVM emits weak local pointer-authentication aliases alongside the actual target symbols.
+            if builtin and '(undefined) weak external' in line:
+                alias = re.fullmatch(r'l(_\w+)\.ptrauth(?:\.\d+)?', name)
+                if alias and alias[1] in names:
+                    continue
+            undefined.add(name)
             continue
         match = re.search(r'\((?:__\w+,[^)]+|absolute|common)\) (weak )?(?:private )?external (?:\[[^\]]*\] )*'
                           r'(?:automatically hidden )?(\S+)', line)
@@ -215,9 +221,12 @@ def main():
     parser.add_argument('--source', type=Path, default=SOURCE, help='PaganiBattery sources (default: this directory)')
     parser.add_argument('--adsp', type=Path, help='directory with PaganiAdsp.h (default: ../PaganiAdsp or TREE/drivers/PaganiAdsp)')
     parser.add_argument('--without-adsp', action='store_true', help='gauge-only build: no battery manager channel')
+    parser.add_argument('--builtin', action='store_true', help='Darwin 24 arm64e kernel class started by IOKit matching')
     parser.add_argument('--out', type=Path, help='output directory (default: TREE/build/pagani-battery)')
     parser.add_argument('--append-to', type=Path, help='also add the objects to this archive (libAdreno830.a)')
     args = parser.parse_args()
+    if args.builtin and args.append_to:
+        parser.error('a built-in power source must be linked through its own archive')
     tree, source = args.tree.resolve(), args.source.resolve()
     if not (tree / RECORD_DIR).is_dir():
         fail(f'{tree} has no XNU compile records ({RECORD_DIR}); run the UniXNU kernel step first')
@@ -231,41 +240,56 @@ def main():
     cxx_record, c_record = load_record(tree, CXX_RECORD), load_record(tree, C_RECORD)
     extra = ['-I', str(source), '-I', str(tree / '.cache/xnu-work/osfmk'), '-mgeneral-regs-only'] + WARNINGS
     extra += ['-I', str(adsp)] if adsp else ['-DPAGANI_BATTERY_NO_ADSP=1']
-    objects = [compile_one(c_record, source / name, out / 'obj' / (Path(name).stem + '.battery.o'), extra) for name in C_SOURCES]
-    objects += [compile_one(cxx_record, source / name, out / 'obj' / (Path(name).stem + '.battery.o'), extra) for name in CXX_SOURCES]
+    if args.builtin:
+        extra += ['-DPAGANI_BATTERY_BUILTIN=1']
+    # Apple's compile records also carry switches that upstream Clang does not recognize.
+    extra += ['-Wno-unknown-warning-option']
+    objects = [compile_one(c_record, source / name, out / 'obj' / (Path(name).stem + '.battery.o'), extra, args.builtin) for name in C_SOURCES]
+    objects += [compile_one(cxx_record, source / name, out / 'obj' / (Path(name).stem + '.battery.o'), extra, args.builtin) for name in CXX_SOURCES]
     for obj in objects:
         if any(sect == '__mod_init_func' for _, sect in sections(obj)):
             fail(f'{obj.name} has a static initializer; only {STAGED} may (registered late by pagani_battery_start)')
-    service = compile_one(cxx_record, source / STAGED, out / 'obj/PaganiBatteryService.battery.o', extra)
-    late = out / 'obj/PaganiBatteryService.battery.late.o'
-    late.unlink(missing_ok=True)
-    subprocess.run([tool('llvm-objcopy'), '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=' + INITIALIZER, str(service),
-                    str(late)], check=True)
-    if text(service) != text(late) or any(sect == '__mod_init_func' for _, sect in sections(late)):
-        fail('staging the service class initializer changed its instructions or kept __mod_init_func')
-    objects.append(late)
+    service = compile_one(cxx_record, source / STAGED, out / 'obj/PaganiBatteryService.battery.o', extra, args.builtin)
+    if args.builtin:
+        if [size for (_, name), (_, size) in sections(service).items() if name == '__mod_init_func'] != [8]:
+            fail('expected exactly one built-in class initializer')
+        required = REQUIRED + ['__ZN13PaganiBattery4initEP12OSDictionary', '__ZN13PaganiBattery5startEP9IOService',
+                               '__ZN13PaganiBattery10gMetaClassE']
+        objects.append(service)
+    else:
+        late = out / 'obj/PaganiBatteryService.battery.late.o'
+        late.unlink(missing_ok=True)
+        subprocess.run([tool('llvm-objcopy'), '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=' + INITIALIZER,
+                        str(service), str(late)], check=True)
+        if text(service) != text(late) or any(sect == '__mod_init_func' for _, sect in sections(late)):
+            fail('staging the service class initializer changed its instructions or kept __mod_init_func')
+        required = REQUIRED + ['_pagani_battery_start', '_pagani_battery_service_create', INITIALIZER]
+        objects.append(late)
 
     archive = out / 'libPaganiBattery.a'
-    archive.unlink(missing_ok=True)
-    subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *map(str, objects)], check=True)
-    members = [m for m in subprocess.run(['xcrun', 'ar', 't', str(archive)], check=True, capture_output=True,
-                                         text=True).stdout.splitlines() if m and not m.startswith('__.SYMDEF')]
-    if sorted(members) != sorted(obj.name for obj in objects):
-        fail(f'archive members {sorted(members)} differ from the objects')
-    defined, undefined = symbols([archive])
-    weak = WEAK + (ADSP_WEAK if adsp else [])
-    problems = [f'{name} not defined' for name in REQUIRED if defined.get(name) != 'strong']
-    problems += [f'{name} must be a weak definition' for name in weak if defined.get(name) != 'weak']
-    if not adsp:
-        problems += [f'{name} defined in the gauge-only build' for name in ADSP_WEAK if name in defined]
-    unexpected = sorted(name for name in undefined if name not in KERNEL_IMPORTS and not name.startswith('__Z'))
-    problems += [f'unexpected kernel import {name}' for name in unexpected]
-    if problems:
-        fail('archive symbol check failed:\n  ' + '\n  '.join(problems))
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        candidate = Path(tmp) / archive.name
+        subprocess.run(['xcrun', 'ar', 'rcs', str(candidate), *map(str, objects)], check=True)
+        members = [m for m in subprocess.run(['xcrun', 'ar', 't', str(candidate)], check=True, capture_output=True,
+                                             text=True).stdout.splitlines() if m and not m.startswith('__.SYMDEF')]
+        if sorted(members) != sorted(obj.name for obj in objects):
+            fail(f'archive members {sorted(members)} differ from the objects')
+        defined, undefined = symbols([candidate], builtin=args.builtin)
+        weak = WEAK + (ADSP_WEAK if adsp else [])
+        problems = [f'{name} not defined' for name in required if defined.get(name) != 'strong']
+        problems += [f'{name} must be a weak definition' for name in weak if defined.get(name) != 'weak']
+        if not adsp:
+            problems += [f'{name} defined in the gauge-only build' for name in ADSP_WEAK if name in defined]
+        unexpected = sorted(name for name in undefined if name not in KERNEL_IMPORTS and not name.startswith('__Z'))
+        problems += [f'unexpected kernel import {name}' for name in unexpected]
+        if problems:
+            fail('archive symbol check failed:\n  ' + '\n  '.join(problems))
+        candidate.replace(archive)
     listed = [source / name for name in C_SOURCES + CXX_SOURCES + [STAGED] + HEADERS] + [Path(__file__).resolve()]
     report = {'archive': str(archive), 'archive_sha256': sha(archive), 'objects': [obj.name for obj in objects],
               'source_sha256': {p.name: sha(p) for p in listed}, 'adsp_header': str(adsp / 'PaganiAdsp.h') if adsp else None,
-              'staged_initializer': INITIALIZER, 'weak': weak, 'undefined': sorted(undefined)}
+              'staged_initializer': None if args.builtin else INITIALIZER, 'builtin': args.builtin,
+              'weak': weak, 'undefined': sorted(undefined)}
     if args.append_to:
         target = args.append_to.resolve()
         if not target.is_file():
@@ -282,7 +306,8 @@ def main():
         report['appended_sha256'] = sha(target)
     (out / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n')
     where = f' and appended to {args.append_to}' if args.append_to else ''
-    print(f'PASS: {len(objects)} objects in {archive}{where} ({INITIALIZER} staged; {len(REQUIRED)} entry points, {len(weak)} weak '
+    registration = 'IOKit matching' if args.builtin else f'{INITIALIZER} staged'
+    print(f'PASS: {len(objects)} objects in {archive}{where} ({registration}; {len(required)} entry points, {len(weak)} weak '
           f'defaults, {len(undefined)} kernel imports; PaganiAdsp header: {adsp or "none (gauge only)"})')
 
 

@@ -24,6 +24,9 @@ extern "C" {
 #include "BatteryCore.h"
 #include "BatteryProps.h"
 }
+#ifdef PAGANI_BATTERY_BUILTIN
+bool pagani_battery_start_service(IOService *service);
+#endif
 
 // The AdapterDetails member names BatteryProps.h documents are IOPM.h's.
 static_assert(__builtin_strcmp(kIOPMPSAdapterDetailsFamilyKey, PBAT_ADAPTER_FAMILY) == 0, "AdapterDetails FamilyCode");
@@ -74,6 +77,10 @@ class PaganiBattery : public IOPMPowerSource {
     }
 
 public:
+#ifdef PAGANI_BATTERY_BUILTIN
+    bool init(OSDictionary *personality) override;
+    bool start(IOService *provider) override;
+#endif
     // Every property through setPSProperty with its symbol: the same keys and OSNumber widths as IOPMPowerSource's own setters
     // (OSSymbols are unique, so "ExternalConnected" here is the class's externalConnectedKey), whose comparison marks what changed.
     void apply(const PbatSnapshot *s, bool first) {
@@ -95,8 +102,24 @@ public:
 };
 OSDefineMetaClassAndStructors(PaganiBattery, IOPMPowerSource)
 
+#ifdef PAGANI_BATTERY_BUILTIN
+bool PaganiBattery::init(OSDictionary *personality) {
+    // IOService matching passes a dictionary. The no-argument IOPMPowerSource initializer
+    // creates the separate power-property dictionary and keys used by setPSProperty().
+    return IOPMPowerSource::init() && (!personality || getPropertyTable()->merge(personality));
+}
+
+bool PaganiBattery::start(IOService *provider) {
+    if (!IOPMPowerSource::start(provider)) return false;
+    if (pagani_battery_start_service(this)) return true;
+    IOPMPowerSource::stop(provider);
+    return false;
+}
+#endif
+
 // Called by PaganiBattery.cpp once this file's class is registered: the service, attached to the platform expert, not yet registered.
 // Null on failure. The platform's attachment and this reference keep it until reboot.
+#ifndef PAGANI_BATTERY_BUILTIN
 extern "C" void *pagani_battery_service_create(void) {
     IOService *platform = IOService::getPlatform();
     PaganiBattery *battery = OSTypeAlloc(PaganiBattery);
@@ -106,6 +129,7 @@ extern "C" void *pagani_battery_service_create(void) {
     }
     return battery;
 }
+#endif
 
 // PaganiBattery.cpp's thread only.
 extern "C" void pagani_battery_service_update(void *service, const PbatSnapshot *snapshot, int first) {

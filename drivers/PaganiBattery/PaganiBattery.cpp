@@ -38,9 +38,11 @@ extern "C" {
 #endif
 }
 
+#ifndef PAGANI_BATTERY_BUILTIN
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void pagani_battery_service_static_init(void) __asm__("__GLOBAL__sub_I_PaganiBatteryService.cpp");
 extern "C" void *pagani_battery_service_create(void);
+#endif
 extern "C" void pagani_battery_service_update(void *service, const PbatSnapshot *snapshot, int first);
 
 // The statically linked kernel refuses undefined weak references: providers that may be absent get weak defaults here. The GCC branch
@@ -543,6 +545,7 @@ void batteryThread(void *, wait_result_t)
     }
 }
 
+#ifndef PAGANI_BATTERY_BUILTIN
 bool registerClasses()
 {
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
@@ -550,8 +553,9 @@ bool registerClasses()
     pagani_battery_service_static_init();
     return OSMetaClass::postModLoad(handle) == kIOReturnSuccess;
 }
+#endif
 
-void fail(int32_t stage, const char *what)
+bool fail(int32_t stage, const char *what)
 {
     pagani_battery_status[0] = -stage;
     char line[96];
@@ -561,15 +565,27 @@ void fail(int32_t stage, const char *what)
     pbat_text_str(&t, what);
     pbat_text_kd(&t, "st", -stage);
     trace(line);
+    if (gRingLock) IOSimpleLockFree(gRingLock);
+    if (gCore) IOFree(gCore, sizeof(*gCore));
+    gRingLock = nullptr;
+    gCore = nullptr;
+#ifdef PAGANI_BATTERY_BUILTIN
+    __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE);
+#endif
+    return false;
 }
 }  // namespace
 
-extern "C" void pagani_battery_start(void)
+#ifdef PAGANI_BATTERY_BUILTIN
+bool pagani_battery_start_service(IOService *service)
+#else
+static bool startBattery()
+#endif
 {
     const unsigned adsp = argument("pagani-adsp", 0);
-    gMode = pagani_battery_mode(argument("pagani-battery", 0));
-    if (!gMode) return;
-    if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL)) return;
+    const unsigned mode = pagani_battery_mode(argument("pagani-battery", 0));
+    if (!mode || __atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL)) return false;
+    gMode = mode;
     pagani_battery_status[0] = 1;
     gConfig.use_gauge = argument("pagani-battery-gauge", 1) != 0;
     gConfig.use_adsp = adsp == 1 && argument("pagani-battery-adsp", 1) != 0;
@@ -586,10 +602,16 @@ extern "C" void pagani_battery_start(void)
     gRingLock = IOSimpleLockAlloc();
     gCore = static_cast<PbatCore *>(IOMallocZero(sizeof(PbatCore)));
     if (!gRingLock || !gCore) return fail(1, "no memory");
+#ifdef PAGANI_BATTERY_BUILTIN
+    // IOKit matched and attached this power source to the board's platform device.
+    gService = service;
+    service->retain();
+#else
     if (!registerClasses()) return fail(2, "class registration");
     pagani_battery_status[0] = 2;
     gService = pagani_battery_service_create();
     if (!gService) return fail(3, "service attach");
+#endif
     pagani_battery_status[0] = 3;
     pagani_battery_core_init(gCore, &gOps, &gConfig);
     char line[160];
@@ -608,6 +630,22 @@ extern "C" void pagani_battery_start(void)
     // The stage before the thread starts: the thread moves it on (5, 6) and may run before this function returns.
     pagani_battery_status[0] = 4;
     thread_t thread = nullptr;
-    if (kernel_thread_start(batteryThread, nullptr, &thread) != KERN_SUCCESS) return fail(4, "thread");
+    if (kernel_thread_start(batteryThread, nullptr, &thread) != KERN_SUCCESS) {
+        IOService *battery = static_cast<IOService *>(gService);
+#ifndef PAGANI_BATTERY_BUILTIN
+        battery->detach(battery->getProvider());
+#endif
+        battery->release();
+        gService = nullptr;
+        return fail(4, "thread");
+    }
     thread_deallocate(thread);
+    return true;
 }
+
+#ifndef PAGANI_BATTERY_BUILTIN
+extern "C" void pagani_battery_start(void)
+{
+    startBattery();
+}
+#endif

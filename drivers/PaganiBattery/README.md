@@ -8,6 +8,10 @@ battery manager's request cycle are ported from UniXNU-sheng (`08cde20e`, `packa
 Status: on the device since 2026-10-31 with the gauge and the inferred charger (`[battery]` lines of the A830 runs), without the DSP.
 The charger PMIC's state and the USB probe pass their host checks and build with zero warnings; neither has run on the device.
 
+## Darwin 24 on PKX110
+
+The 22H384 defconfig links the standalone arm64e archive. IOKit matches the power source on the registered ArmDTPlatform service. The dictionary initializer creates the IOPMPowerSource property store before applying the personality. With `pagani-battery=1` the worker polls the NFG8011B gauge and publishes its first usable snapshot to powerd. This configuration builds without the ADSP channel and leaves charging control at its default value of zero. Device readings on iOS 18 still require a boot test.
+
 ## Two sources
 
 | Source | What it gives | Needs |
