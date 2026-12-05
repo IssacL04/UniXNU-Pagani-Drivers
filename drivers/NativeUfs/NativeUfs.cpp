@@ -1549,7 +1549,7 @@ static char gPendingUuid[4][37];
 static UfsRootPlan gPublicationPlan;
 static NativeUfs *gPendingProvider;
 
-static bool mediaWithUuidExists (const char *uuid, NativeUfsBlock *window)
+static bool bsdVolumeReady (const char *uuid, NativeUfsBlock *window)
 {
   OSDictionary *matching = IOService::serviceMatching ("IOMedia");
   OSDictionary *properties = OSDictionary::withCapacity (1);
@@ -1562,6 +1562,14 @@ static bool mediaWithUuidExists (const char *uuid, NativeUfsBlock *window)
       for (unsigned matches = 0; matches < 64 && !found; ++matches) {
         IORegistryEntry *media = OSDynamicCast (IORegistryEntry, iterator->getNextObject ());
         if (!media) break;
+        OSDictionary *snapshot = media->dictionaryWithProperties ();
+        if (!snapshot) continue;
+        bool ready = ufsBsdVolumeReady (uuid, OSDynamicCast (OSString, snapshot->getObject ("UUID")),
+          OSDynamicCast (OSString, snapshot->getObject (kIOBSDNameKey)),
+          OSDynamicCast (OSNumber, snapshot->getObject (kIOBSDMajorKey)),
+          OSDynamicCast (OSNumber, snapshot->getObject (kIOBSDMinorKey)));
+        snapshot->release ();
+        if (!ready) continue;
         IORegistryIterator *parents = IORegistryIterator::iterateOver (
           media, gIOServicePlane, kIORegistryIterateRecursively | kIORegistryIterateParents);
         if (parents) {
@@ -1633,7 +1641,7 @@ static void publishThread (void *, wait_result_t)
       bool ready = false;
       // Diagnostic mode affects reporting only, never the dependency gate.
       for (unsigned tick = 0; tick <= 300; ++tick) {
-        ready = mediaWithUuidExists (uuid, device);
+        ready = bsdVolumeReady (uuid, device);
         if (ready || tick == 300) break;
         IOSleep (100);
       }
@@ -1648,7 +1656,7 @@ static void publishThread (void *, wait_result_t)
     gRootDiagnostic.result = result.phase == UfsRootPhase::Start ? kIOReturnIOError : kIOReturnTimeout;
     const char *reason = result.phase == UfsRootPhase::Start ? "root window service start failed" :
       (!strcmp (gPendingDevice[result.index]->windowLabel (), "SystemOS") ?
-       "SystemOS signed volume not found" : "signed root window volume not found");
+       "SystemOS BSD volume not ready" : "signed root BSD volume not ready");
     IOLog ("NativeUfs: root publisher stopped at window %u; published=%u\n", result.index, result.published);
     // Start failures have already released their unpublished object; do not
     // dereference it here. The media-failure object is deliberately retained.

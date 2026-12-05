@@ -40,7 +40,37 @@ struct Iterator {
   bool isValid() {return valid;}
   int *getNextObject() {if(invalidateOnNext)valid=false;return position<entries.size()?entries[position++]:nullptr;}
 };
+struct StringProperty {
+  const char *text;
+  bool isEqualTo(const char *other) const { return !strcmp(text, other); }
+  size_t getLength() const { return strlen(text); }
+};
+struct NumberProperty {
+  unsigned long long value;
+  unsigned long long unsigned64BitValue() const { return value; }
+};
+static void testBsdPublication() {
+  const char *wanted = "9F1E9F09-B2A0-4844-98CB-E1025B99C4CE";
+  StringProperty identity{wanted}, name{"disk1s1"}, empty{""};
+  NumberProperty majorNumber{14}, minorNumber{0};
+  for (unsigned mask = 0; mask < 16; ++mask) {
+    bool ready = ufsBsdVolumeReady(wanted, mask & 1 ? &identity : nullptr, mask & 2 ? &name : nullptr,
+                                   mask & 4 ? &majorNumber : nullptr, mask & 8 ? &minorNumber : nullptr);
+    assert(ready == (mask == 15));
+  }
+  assert(!ufsBsdVolumeReady("other volume", &identity, &name, &majorNumber, &minorNumber));
+  assert(!ufsBsdVolumeReady(wanted, &identity, &empty, &majorNumber, &minorNumber));
+  majorNumber.value = 255;
+  minorNumber.value = 0xffffff;
+  assert(ufsBsdVolumeReady(wanted, &identity, &name, &majorNumber, &minorNumber));
+  ++majorNumber.value;
+  assert(!ufsBsdVolumeReady(wanted, &identity, &name, &majorNumber, &minorNumber));
+  --majorNumber.value;
+  ++minorNumber.value;
+  assert(!ufsBsdVolumeReady(wanted, &identity, &name, &majorNumber, &minorNumber));
+}
 int main() {
+  testBsdPublication();
   const char *names[] = {"OS","Aux","SystemOS","Other"}; UfsRootPlan plan;
   assert(ufsBuildRootPlan(names,4,plan));
   assert(plan.count==4 && plan.order[0]==2 && plan.order[1]==1 && plan.order[2]==3 && plan.order[3]==0);
@@ -83,4 +113,5 @@ int main() {
   {Iterator i{{&window}};i.invalidateOnNext=true;assert(!ufsMediaHasAncestor(i,&window));}
   {Iterator i; i.entries.assign(256,&media);i.entries.push_back(&window);assert(!ufsMediaHasAncestor(i,&window));}
   puts("PASS: complete preparation or rollback, dispatch failure, SystemOS first/OS last, every start/media failure, no future publication, retained started devices, bounded valid ancestry");
+  puts("PASS: all 16 BSD property states, exact UUID, nonempty name, zero minor and dev_t limits");
 }

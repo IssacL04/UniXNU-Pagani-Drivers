@@ -70,8 +70,18 @@ static UfsRootPublicationResult ufsPublishRootWindows (Ops &ops, const UfsRootPl
   }
   return { UfsRootPhase::Complete, plan.count, published };
 }
-// A same-UUID IOMedia is ready only when its parent traversal reaches the
-// actual verified window. An invalid or overlong iterator fails closed.
+// IOMedia can match before its BSD client finishes creating the device nodes.
+// The caller takes all four typed properties from the same registry snapshot.
+template <class String, class Number>
+static bool ufsBsdVolumeReady (const char *uuid, const String *identity, const String *name,
+                               const Number *majorNumber, const Number *minorNumber)
+{
+  return identity && identity->isEqualTo (uuid) && name && name->getLength () &&
+         majorNumber && majorNumber->unsigned64BitValue () <= 0xff &&
+         minorNumber && minorNumber->unsigned64BitValue () <= 0xffffff;
+}
+
+// An invalid or overlong path to the verified window fails closed.
 template <class Iterator, class Entry>
 static bool ufsMediaHasAncestor (Iterator &iterator, Entry *window)
 {
