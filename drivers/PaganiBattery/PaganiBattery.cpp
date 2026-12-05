@@ -33,7 +33,9 @@ extern "C" {
 #include "PaganiBattery.h"
 #ifndef PAGANI_BATTERY_NO_ADSP
 // PaganiAdsp's interface (drivers/PaganiAdsp, on the include path from the build); its weak defaults let the kernel link without it.
+#ifndef PAGANI_BATTERY_LINKED_ADSP
 #define PAGANI_ADSP_WEAK_DEFAULTS
+#endif
 #include "PaganiAdsp.h"
 #endif
 }

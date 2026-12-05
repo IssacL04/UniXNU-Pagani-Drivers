@@ -10,7 +10,7 @@ The charger PMIC's state and the USB probe pass their host checks and build with
 
 ## Darwin 24 on PKX110
 
-The 22H384 defconfig links the standalone arm64e archive. IOKit matches the power source on the registered ArmDTPlatform service. The dictionary initializer creates the IOPMPowerSource property store before applying the personality. With `pagani-battery=1` the worker polls the NFG8011B gauge and publishes its first usable snapshot to powerd. This configuration builds without the ADSP channel and leaves charging control at its default value of zero. Device readings on iOS 18 still require a boot test.
+The 22H384 defconfig links the standalone arm64e archive. IOKit matches the power source on the registered ArmDTPlatform service. The dictionary initializer creates the IOPMPowerSource property store before applying the personality. With `pagani-battery=1` the worker polls the NFG8011B gauge and publishes its first usable snapshot to powerd. The default build polls the gauge. Building with `XNU_PAGANI_ADSP=1 XNU_NATIVE_UFS=1` links the PMIC_RTR_ADSP_APPS client to PaganiAdsp. The channel becomes available when the authenticated DSP opens it. Charging control defaults to zero. Device readings on iOS 18 still require a boot test.
 
 ## Two sources
 

@@ -28,6 +28,9 @@ C_RECORD = RECORD_DIR / 'bsd/DEVELOPMENT/bsd_init.o.json'
 C_SOURCES = ['QcomSmem.c', 'QcomSmp2p.c', 'QcomGlink.c', 'QcomQrtr.c', 'QcomMdt.c', 'FatVolume.c', 'AdspFirmware.c', 'AdspCore.c',
              'AdspQrtr.c', 'AdspPlatform.c']
 CXX_SOURCES = ['PaganiAdsp.cpp']
+POWER_SOURCES = ['Sm8750Scm.c', 'Sm8750AossQmp.c', 'Sm8750Rpmh.c']
+NATIVE_PROVIDERS = ['_native_ufs_part_find', '_native_ufs_part_read', '_native_ufs_part_status',
+                    '_armcpu_spi_attach', '_armcpu_spi_disable']
 WARNINGS = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator', '-Wno-reorder-init-list',
             '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier', '-Wno-sign-conversion',
             '-Wno-shorten-64-to-32']
@@ -79,7 +82,7 @@ def command(record, source, obj, extra):
     return result + extra
 
 
-def compile_one(record, source, obj, extra):
+def compile_one(record, source, obj, extra, darwin24):
     obj.parent.mkdir(parents=True, exist_ok=True)
     obj.unlink(missing_ok=True)
     result = subprocess.run(command(record, source, obj, extra), cwd=record['directory'], capture_output=True, text=True)
@@ -88,33 +91,39 @@ def compile_one(record, source, obj, extra):
         fail(f'{source}:\n{output[-4000:]}')
     if 'warning:' in output:
         fail(f'{source} compiled with warnings:\n{output[-4000:]}')
-    audit(obj)
+    audit(obj, darwin24)
     return obj
 
 
-def audit(obj):
+def audit(obj, darwin24):
     data = obj.read_bytes()
-    magic, cpu, _, kind, count, _ = struct.unpack_from('<6I', data)
-    if (magic, cpu, kind) != (0xfeedfacf, 0x100000c, 1):
-        fail(f'{obj}: not an ARM64 Mach-O object')
+    magic, cpu, subtype, kind, count, _ = struct.unpack_from('<6I', data)
+    if (magic, cpu, subtype, kind) != (0xfeedfacf, 0x100000c, 0xc0000002 if darwin24 else 0, 1):
+        fail(f'{obj}: unexpected Mach-O CPU subtype or file type')
     offset, version = 32, None
     for _ in range(count):
         cmd, size = struct.unpack_from('<II', data, offset)
         if cmd == 0x32:
             version = struct.unpack_from('<II', data, offset + 8)
         offset += size
-    if version != (2, 0x110000):
-        fail(f'{obj}: LC_BUILD_VERSION {version} is not iOS 17.0')
+    if version != (2, 0x120000 if darwin24 else 0x110000):
+        fail(f'{obj}: LC_BUILD_VERSION {version} does not match the selected iOS target')
 
 
-def symbols(paths):
+def symbols(paths, darwin24=False):
     """{name: 'weak'|'strong'} defined and {name} undefined over objects or archives, from nm -m."""
     output = subprocess.run(['xcrun', 'nm', '-m', *map(str, paths)], check=True, capture_output=True, text=True).stdout
+    names = {line.split()[-1] for line in output.splitlines() if line.strip()}
     defined, undefined = {}, set()
     for line in output.splitlines():
         match = re.search(r'\(undefined\) (?:weak )?external (?:\[[^\]]*\] )*(\S+)', line)
         if match:
-            undefined.add(match.group(1))
+            name = match.group(1)
+            if darwin24 and '(undefined) weak external' in line:
+                alias = re.fullmatch(r'l(_\w+)\.ptrauth(?:\.\d+)?', name)
+                if alias and alias[1] in names:
+                    continue
+            undefined.add(name)
             continue
         match = re.search(r'\((?:__\w+,[^)]+|absolute)\) (weak )?(?:private )?external (?:\[[^\]]*\] )*'
                           r'(?:automatically hidden )?(\S+)', line)
@@ -148,9 +157,12 @@ def main():
     parser.add_argument('--adreno830', type=Path, help='Adreno830 sources (default: TREE/drivers/Adreno830)')
     parser.add_argument('--out', type=Path, help='output directory (default: TREE/build/pagani-adsp)')
     parser.add_argument('--append-to', type=Path, help='also add the objects to this archive (libAdreno830.a)')
+    parser.add_argument('--darwin24', action='store_true', help='build the native arm64e ADSP with its three SoC power sources')
     args = parser.parse_args()
+    if args.darwin24 and args.append_to:
+        parser.error('--darwin24 uses a standalone archive')
     tree, source = args.tree.resolve(), args.source.resolve()
-    adreno = (args.adreno830 or tree / 'drivers/Adreno830').resolve()
+    adreno = (args.adreno830 or (source.parent / 'Adreno830' if args.darwin24 else tree / 'drivers/Adreno830')).resolve()
     platform = adreno / 'platform/sm8750'
     if not (platform / 'Sm8750Scm.h').is_file():
         fail(f'{platform}/Sm8750Scm.h missing; PaganiAdsp depends on the Adreno830 component (its SM8750 platform layer)')
@@ -159,23 +171,38 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     cxx_record, c_record = load_record(tree, CXX_RECORD), load_record(tree, C_RECORD)
     extra = ['-I', str(source), '-I', str(platform), '-I', str(tree / '.cache/xnu-work/osfmk')] + WARNINGS
+    if args.darwin24:
+        extra.extend(['-DPAGANI_ADSP_DARWIN24=1', '-I', str(source.parent / 'NativeUfs'), '-mgeneral-regs-only'])
+    extra.append('-Wno-unknown-warning-option')
     objects = []
+    if args.darwin24:
+        for name in POWER_SOURCES:
+            objects.append(compile_one(c_record, platform / name, out / 'obj' / (Path(name).stem + '.adsp.o'), extra, True))
     for name in C_SOURCES:
-        objects.append(compile_one(c_record, source / name, out / 'obj' / (Path(name).stem + '.adsp.o'), extra))
+        objects.append(compile_one(c_record, source / name, out / 'obj' / (Path(name).stem + '.adsp.o'), extra, args.darwin24))
     for name in CXX_SOURCES:
-        objects.append(compile_one(cxx_record, source / name, out / 'obj' / (Path(name).stem + '.o'), extra))
+        objects.append(compile_one(cxx_record, source / name, out / 'obj' / (Path(name).stem + '.o'), extra, args.darwin24))
     archive = out / 'libPaganiAdsp.a'
     archive.unlink(missing_ok=True)
     subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *map(str, objects)], check=True)
-    defined, undefined = symbols([archive])
+    defined, undefined = symbols([archive], args.darwin24)
     problems = [f'{name} not defined' for name in REQUIRED if defined.get(name) != 'strong']
-    problems += [f'{name} must be a weak definition' for name in WEAK if defined.get(name) != 'weak']
-    problems += [f'{name} must come from libAdreno830.a, not be compiled here' for name in PLATFORM if name in defined]
+    weak = WEAK
+    if args.darwin24:
+        weak = [name for name in WEAK if name not in NATIVE_PROVIDERS and name != '_boot_progress_trace']
+        problems += [f'{name} must be provided by NativeUfs or ArmCpu' for name in NATIVE_PROVIDERS
+                     if name not in undefined or name in defined]
+        problems += [f'{name} missing from the SoC power sources' for name in PLATFORM if defined.get(name) != 'strong']
+    else:
+        problems += [f'{name} must come from libAdreno830.a, not be compiled here' for name in PLATFORM if name in defined]
+    problems += [f'{name} must be a weak definition' for name in weak if defined.get(name) != 'weak']
     if problems:
         fail('archive symbol check failed:\n  ' + '\n  '.join(problems))
-    report = {'archive': str(archive), 'archive_sha256': sha(archive), 'objects': [o.name for o in objects],
+    report = {'darwin24': args.darwin24, 'archive': str(archive), 'archive_sha256': sha(archive), 'objects': [o.name for o in objects],
               'source_sha256': {name: sha(source / name) for name in C_SOURCES + CXX_SOURCES},
               'platform': str(platform), 'undefined': sorted(undefined)}
+    if args.darwin24:
+        report['platform_sha256'] = {name: sha(platform / name) for name in POWER_SOURCES}
     if args.append_to:
         target = args.append_to.resolve()
         if not target.is_file():
@@ -195,7 +222,7 @@ def main():
         report['appended_sha256'] = sha(target)
     (out / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n')
     where = f' and appended to {args.append_to}' if args.append_to else ''
-    print(f'PASS: {len(objects)} objects in {archive}{where}; {len(REQUIRED)} entry points, {len(WEAK)} weak defaults, '
+    print(f'PASS: {len(objects)} objects in {archive}{where}; {len(REQUIRED)} entry points, {len(weak)} shared weak definitions, '
           f'{len([n for n in undefined if n.startswith("_Sm8750")])} platform imports')
 
 

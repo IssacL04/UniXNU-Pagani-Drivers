@@ -23,6 +23,7 @@ are only read). Zero warnings: -Wall -Wextra -Werror with the policy of the refe
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import struct
@@ -206,7 +207,7 @@ def strong_per_member(archive):
 
 
 def find_adsp(args, tree, source):
-    if args.without_adsp:
+    if args.without_adsp or (args.board_adsp and os.environ.get('XNU_PAGANI_ADSP') != '1'):
         return None
     candidates = [args.adsp] if args.adsp else [source.parent / 'PaganiAdsp', tree / 'drivers/PaganiAdsp']
     for candidate in candidates:
@@ -220,11 +221,15 @@ def main():
     parser.add_argument('--tree', type=Path, default=Path.cwd(), help='UniXNU build tree (default: the working directory)')
     parser.add_argument('--source', type=Path, default=SOURCE, help='PaganiBattery sources (default: this directory)')
     parser.add_argument('--adsp', type=Path, help='directory with PaganiAdsp.h (default: ../PaganiAdsp or TREE/drivers/PaganiAdsp)')
-    parser.add_argument('--without-adsp', action='store_true', help='gauge-only build: no battery manager channel')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--board-adsp', action='store_true', help='link the native ADSP channel when XNU_PAGANI_ADSP=1')
+    mode.add_argument('--without-adsp', action='store_true', help='gauge-only build: no battery manager channel')
     parser.add_argument('--builtin', action='store_true', help='Darwin 24 arm64e kernel class started by IOKit matching')
     parser.add_argument('--out', type=Path, help='output directory (default: TREE/build/pagani-battery)')
     parser.add_argument('--append-to', type=Path, help='also add the objects to this archive (libAdreno830.a)')
     args = parser.parse_args()
+    if args.board_adsp and not args.builtin:
+        parser.error('--board-adsp requires --builtin')
     if args.builtin and args.append_to:
         parser.error('a built-in power source must be linked through its own archive')
     tree, source = args.tree.resolve(), args.source.resolve()
@@ -240,6 +245,9 @@ def main():
     cxx_record, c_record = load_record(tree, CXX_RECORD), load_record(tree, C_RECORD)
     extra = ['-I', str(source), '-I', str(tree / '.cache/xnu-work/osfmk'), '-mgeneral-regs-only'] + WARNINGS
     extra += ['-I', str(adsp)] if adsp else ['-DPAGANI_BATTERY_NO_ADSP=1']
+    linked_adsp = bool(args.board_adsp and adsp)
+    if linked_adsp:
+        extra += ['-DPAGANI_BATTERY_LINKED_ADSP=1']
     if args.builtin:
         extra += ['-DPAGANI_BATTERY_BUILTIN=1']
     # Apple's compile records also carry switches that upstream Clang does not recognize.
@@ -275,19 +283,23 @@ def main():
         if sorted(members) != sorted(obj.name for obj in objects):
             fail(f'archive members {sorted(members)} differ from the objects')
         defined, undefined = symbols([candidate], builtin=args.builtin)
-        weak = WEAK + (ADSP_WEAK if adsp else [])
+        weak = WEAK + (ADSP_WEAK if adsp and not linked_adsp else [])
         problems = [f'{name} not defined' for name in required if defined.get(name) != 'strong']
         problems += [f'{name} must be a weak definition' for name in weak if defined.get(name) != 'weak']
         if not adsp:
             problems += [f'{name} defined in the gauge-only build' for name in ADSP_WEAK if name in defined]
-        unexpected = sorted(name for name in undefined if name not in KERNEL_IMPORTS and not name.startswith('__Z'))
+        channel_imports = ADSP_IMPORTS if linked_adsp else set()
+        if linked_adsp:
+            problems += [f'{name} must import the native ADSP provider' for name in channel_imports if name not in undefined]
+            problems += [f'unexpected local ADSP definition {name}' for name in ADSP_WEAK if name in defined]
+        unexpected = sorted(name for name in undefined if name not in KERNEL_IMPORTS | channel_imports and not name.startswith('__Z'))
         problems += [f'unexpected kernel import {name}' for name in unexpected]
         if problems:
             fail('archive symbol check failed:\n  ' + '\n  '.join(problems))
         candidate.replace(archive)
     listed = [source / name for name in C_SOURCES + CXX_SOURCES + [STAGED] + HEADERS] + [Path(__file__).resolve()]
     report = {'archive': str(archive), 'archive_sha256': sha(archive), 'objects': [obj.name for obj in objects],
-              'source_sha256': {p.name: sha(p) for p in listed}, 'adsp_header': str(adsp / 'PaganiAdsp.h') if adsp else None,
+              'source_sha256': {p.name: sha(p) for p in listed}, 'adsp_header': str(adsp / 'PaganiAdsp.h') if adsp else None, 'linked_adsp': linked_adsp,
               'staged_initializer': None if args.builtin else INITIALIZER, 'builtin': args.builtin,
               'weak': weak, 'undefined': sorted(undefined)}
     if args.append_to:

@@ -9,6 +9,15 @@ Off by default. `pagani-adsp=1` starts one kernel thread from Stage7Probe (`paga
 is allocated, mapped or started, and every client call reports `PaganiAdspOff`. Nothing panics: every failure is a stage and a code in
 the status and a `[adsp]` line in the BootProgress ramoops log (U records, `pagani-ramoops=1`).
 
+## Darwin 24 on PKX110
+
+The 22H384 board builds the ADSP and the three SM8750 power sources from the
+same driver bundle. Select `XNU_PAGANI_ADSP=1 XNU_NATIVE_UFS=1` to link them.
+ArmDTPlatform calls the start hook after platform initialization. The worker
+starts only with the `pagani-adsp=1` boot argument. It reads the firmware via
+NativeUfs, authenticates both images using PAS, and serves GLINK and QRTR.
+Darwin 24 logs the stages with IOLog. Hardware startup remains unverified.
+
 ## Bring-up
 
 | Stage | Step | 13T facts |

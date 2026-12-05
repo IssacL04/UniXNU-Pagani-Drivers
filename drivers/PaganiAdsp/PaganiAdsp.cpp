@@ -28,13 +28,19 @@ extern "C" {
 
 // The statically linked kernel refuses undefined weak references: providers that may be absent get weak defaults here.
 extern "C" {
+__attribute__((weak)) volatile uint32_t pagani_panel_probe_quiet;
+#if defined(PAGANI_ADSP_DARWIN24)
+#include "NativeUfsPart.h"
+IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
+IOReturn armcpu_spi_disable(uint32_t);
+#else
 __attribute__((weak)) void boot_progress_trace(const char *) {}
-__attribute__((weak)) volatile uint32_t pagani_panel_probe_quiet;      // the word UfsLog.c's writer stops on while it is not 0, bit by bit
 __attribute__((weak)) int native_ufs_part_find(const char *, uint32_t *, uint64_t *, uint64_t *) {return 0;}
 __attribute__((weak)) int native_ufs_part_read(uint32_t, uint64_t, uint32_t, void *) {return 0;}
 __attribute__((weak)) int native_ufs_part_status(void) {return -1;}
 __attribute__((weak)) IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) {return kIOReturnUnsupported;}
 __attribute__((weak)) IOReturn armcpu_spi_disable(uint32_t) {return kIOReturnUnsupported;}
+#endif
 void pmap_set_cache_attributes(ppnum_t pn, unsigned int cacheattr);
 extern uint64_t gPhysBase, gPhysSize;
 }
@@ -95,7 +101,9 @@ uint64_t nowNs()
 }
 void trace(const char *line)
 {
+#if !defined(PAGANI_ADSP_DARWIN24)
     boot_progress_trace(line);
+#endif
     IOLog("%s\n", line);
 }
 

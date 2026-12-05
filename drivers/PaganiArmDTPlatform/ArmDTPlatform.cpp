@@ -32,6 +32,9 @@
 
 #include "PlatformHalt.h"
 #include "PlatformRtc.h"
+#if defined(XNU_PAGANI_ADSP) && XNU_PAGANI_ADSP
+#include "PaganiAdsp.h"
+#endif
 #if defined(XNU_PAGANI_HAPTICS) && XNU_PAGANI_HAPTICS
 #include "PaganiHaptics.h"
 #endif
@@ -443,6 +446,9 @@ bool ArmDTPlatform::start (IOService *provider)
       thread_deallocate (thread);
     }
   }
+#if defined(XNU_PAGANI_ADSP) && XNU_PAGANI_ADSP
+  pagani_adsp_start ();
+#endif
 #if defined(XNU_PAGANI_HAPTICS) && XNU_PAGANI_HAPTICS
   pagani_haptics_start ();
 #endif
