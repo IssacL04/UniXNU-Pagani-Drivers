@@ -33,6 +33,7 @@
   gUniXNULoaderProtocolGuid ## PRODUCES
   gEfiSimpleFileSystemProtocolGuid ## CONSUMES
   gEfiLoadedImageProtocolGuid ## CONSUMES
+  gEfiRngProtocolGuid ## CONSUMES
   gEfiGraphicsOutputProtocolGuid ## CONSUMES
 
 [Guids]

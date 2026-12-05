@@ -10,6 +10,7 @@
 #include <Library/UefiLib.h>
 #include <Protocol/UniXNULoader.h>
 #include <Protocol/LoadedImage.h>
+#include <Protocol/Rng.h>
 #include <Protocol/GraphicsOutput.h>
 #include <Protocol/SimpleFileSystem.h>
 #include "BootArgs.h"
@@ -265,8 +266,26 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
 }
 
 STATIC
+EFI_STATUS
+FillRandomSeed (UINT8 *Seed, UINTN Size)
+{
+  EFI_RNG_PROTOCOL *Rng;
+  EFI_STATUS       Status;
+
+  Status = gBS->LocateProtocol (&gEfiRngProtocolGuid, NULL, (VOID **)&Rng);
+  if (EFI_ERROR (Status)) { return Status; }
+  Status = Rng->GetRNG (Rng, NULL, Size, Seed);
+  if (EFI_ERROR (Status)) { return Status; }
+  // Darwin 24 refuses an all-zero boot seed. Publish the XNU property only after success.
+  if (IsZeroBuffer (Seed, Size)) { return EFI_DEVICE_ERROR; }
+  ZeroMem (Seed - 36, 32);
+  CopyMem (Seed - 36, "random-seed", sizeof ("random-seed"));
+  return EFI_SUCCESS;
+}
+
+STATIC
 BOOLEAN
-AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN DramOffsets[2])
+AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN DramOffsets[2], UINTN *SeedOffset)
 {
   UINT32 Properties;
   UINT32 Children;
@@ -275,9 +294,11 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
   UINTN  Path;
   UINTN  Candidate;
   UINTN  TrustCandidate;
+  UINTN  SeedCandidate;
   UINTN  MemoryCandidate;
   UINTN  DramCandidate[2];
   UINTN  Field;
+  CONST CHAR8 *Key;
   CONST UINT8 *Name;
   UINTN  NameLength;
 
@@ -285,6 +306,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
   NameLength = 0;
   Candidate = MAX_UINTN;
   TrustCandidate = MAX_UINTN;
+  SeedCandidate = MAX_UINTN;
   MemoryCandidate = MAX_UINTN;
   DramCandidate[0] = DramCandidate[1] = MAX_UINTN;
   if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
@@ -294,34 +316,40 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
   if (Properties > (Size - *Offset) / 36) { return FALSE; }
   for (Index = 0; Index < Properties; Index++) {
     if (Size - *Offset < 36) { return FALSE; }
-    if (ScanMem8 (Data + *Offset, 32, 0) == NULL) { return FALSE; }
+    Key = (CONST CHAR8 *)(Data + *Offset);
+    if (ScanMem8 (Key, 32, 0) == NULL) { return FALSE; }
     Length = U32 (Data + *Offset + 32);
     *Offset += 36;
     if (Length > Size - *Offset) { return FALSE; }
-    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "name") == 0) {
+    if (AsciiStrCmp (Key, "name") == 0) {
       if (Name != NULL) { return FALSE; }
       Name = Data + *Offset;
       NameLength = Length;
     }
-    if ((AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "RAMDisk") == 0) ||
-        (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "PackedRAMDisk") == 0)) {
-      if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "PackedRAMDisk") == 0) {
+    if ((AsciiStrCmp (Key, "RAMDisk") == 0) ||
+        (AsciiStrCmp (Key, "PackedRAMDisk") == 0)) {
+      if (AsciiStrCmp (Key, "PackedRAMDisk") == 0) {
         if (*KeepPacked) { return FALSE; }
         *KeepPacked = TRUE;
       }
       if ((Candidate != MAX_UINTN) || (Length != 16)) { return FALSE; }
       Candidate = *Offset;
     }
-    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "TrustCache") == 0) {
+    if (AsciiStrCmp (Key, "TrustCache") == 0) {
       if ((TrustCandidate != MAX_UINTN) || (Length != 16)) { return FALSE; }
       TrustCandidate = *Offset;
     }
-    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "darwinboot-memory-size") == 0) {
+    if ((AsciiStrCmp (Key, "random-seed") == 0) || (AsciiStrCmp (Key, "darwinboot-random-seed") == 0)) {
+      if (SeedCandidate != MAX_UINTN) { return FALSE; }
+      SeedCandidate = *Offset;
+      if ((AsciiStrCmp (Key, "darwinboot-random-seed") == 0) && ((Length < 64) || (Length > 256))) { return FALSE; }
+    }
+    if (AsciiStrCmp (Key, "darwinboot-memory-size") == 0) {
       if ((MemoryCandidate != MAX_UINTN) || (Length != 8)) { return FALSE; }
       MemoryCandidate = *Offset;
     }
     for (Field = 0; Field < 2; Field++) {
-      if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), Field == 0 ? "dram-base" : "dram-size") == 0) {
+      if (AsciiStrCmp (Key, Field == 0 ? "dram-base" : "dram-size") == 0) {
         if ((DramCandidate[Field] != MAX_UINTN) || (Length != 8)) { return FALSE; }
         DramCandidate[Field] = *Offset;
       }
@@ -342,6 +370,10 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
     if (*TrustCacheOffset != MAX_UINTN) { return FALSE; }
     *TrustCacheOffset = TrustCandidate;
   }
+  if ((Path == 1) && (SeedCandidate != MAX_UINTN)) {
+    if (*SeedOffset != MAX_UINTN) { return FALSE; }
+    *SeedOffset = SeedCandidate;
+  }
   if (MemoryCandidate != MAX_UINTN) {
     if ((Path != 1) || (*WindowSize != 0)) { return FALSE; }
     *WindowSize = U64 (Data + MemoryCandidate);
@@ -355,7 +387,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
   }
   if (Children > (Size - *Offset) / 8) { return FALSE; }
   for (Index = 0; Index < Children; Index++) {
-    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, WindowSize, KeepPacked, DramOffsets)) { return FALSE; }
+    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, WindowSize, KeepPacked, DramOffsets, SeedOffset)) { return FALSE; }
   }
   return TRUE;
 }
@@ -570,6 +602,9 @@ Boot (
   UINT64                          RamdiskAddress;
   UINTN                           RamdiskOffset;
   UINTN                           DramOffsets[2];
+  UINTN                           SeedOffset = MAX_UINTN;
+  UINT8                           *GeneratedSeed = NULL;
+  UINTN                           SeedSize = 0;
   UINTN                           RamdiskBytes;
   UINTN                           RamdiskExpandedSize;
   BOOLEAN                         RamdiskPacked;
@@ -633,7 +668,7 @@ Boot (
   TrustCacheOffset = MAX_UINTN;
   WindowSize = 0;
   KeepPacked = FALSE;
-  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &WindowSize, &KeepPacked, DramOffsets) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &WindowSize, &KeepPacked, DramOffsets, &SeedOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
   if ((DramOffsets[0] == MAX_UINTN) != (DramOffsets[1] == MAX_UINTN)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
   if ((DramOffsets[0] != MAX_UINTN) && ((U64 ((UINT8 *)Tree + DramOffsets[0]) == 0) != (U64 ((UINT8 *)Tree + DramOffsets[1]) == 0))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
@@ -689,6 +724,13 @@ Boot (
   Args->DeviceTreeLength = (UINT32)TreeSize;
   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
   CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
+  if ((SeedOffset != MAX_UINTN) &&
+      (AsciiStrCmp ((CONST CHAR8 *)Tree + SeedOffset - 36, "darwinboot-random-seed") == 0)) {
+    GeneratedSeed = (UINT8 *)(UINTN)(TreeAddress + SeedOffset);
+    SeedSize = U32 (GeneratedSeed - 4);
+    Status = FillRandomSeed (GeneratedSeed, SeedSize);
+    if (EFI_ERROR (Status)) { goto Fail; }
+  }
   // Zero placeholders request the XNU-visible RAM range actually owned by this boot.
   if ((DramOffsets[0] != MAX_UINTN) && (U64 ((UINT8 *)Tree + DramOffsets[0]) == 0)) {
     WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + DramOffsets[0]), Address);
@@ -756,6 +798,7 @@ Boot (
   CpuDeadLoop ();
   return EFI_ABORTED;
 Fail:
+  if (GeneratedSeed != NULL) { ZeroMem (GeneratedSeed, SeedSize); }
   if (Root != NULL) { Root->Close (Root); }
   if (Image != NULL) { FreePool (Image); }
   if (Tree != NULL) { FreePool (Tree); }

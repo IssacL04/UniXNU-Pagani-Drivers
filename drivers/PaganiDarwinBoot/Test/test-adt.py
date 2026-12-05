@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile the real loader ADT parser and check the DRAM placeholder contract."""
+"""Compile the real loader ADT parser and check the loader-filled properties."""
 import ctypes
 from pathlib import Path
 import struct
@@ -51,10 +51,10 @@ static uint64_t U64(const void *p) { uint64_t n; memcpy(&n,p,8); return n; }
         code = code.replace('#define ScanMem8 memchr', '#define ScanMem8(p,n,v) memchr(p,v,n)')
         code += body + r'''
 int parse(const uint8_t *data, size_t size, size_t out[2]) {
-    size_t offset=0, ram=SIZE_MAX, trust=SIZE_MAX;
+    size_t offset=0, ram=SIZE_MAX, trust=SIZE_MAX, seed=SIZE_MAX;
     uint64_t window=0; int packed=0;
     out[0]=out[1]=SIZE_MAX;
-    return AdtNode(data,size,&offset,0,3,&ram,&trust,&window,&packed,out) && offset==size;
+    return AdtNode(data,size,&offset,0,3,&ram,&trust,&window,&packed,out,&seed) && offset==size;
 }
 '''
         path = Path(cls.temp.name)
@@ -78,6 +78,20 @@ int parse(const uint8_t *data, size_t size, size_t out[2]) {
         self.assertNotEqual(*offsets)
         for length in range(len(data)):
             self.assertEqual(self.parse(data[:length])[0], 0)
+
+    def test_seed_reservation(self):
+        def validate(*properties):
+            return self.parse(node('device-tree', children=[node('chosen', properties)]))[0]
+        for size in (64, 256):
+            slot = ('darwinboot-random-seed', bytes(size))
+            self.assertEqual(validate(slot), 1)
+            self.assertEqual(validate(slot, slot), 0)
+            legacy = ('random-seed', b'X' * size)
+            self.assertEqual(validate(legacy), 1)
+            self.assertEqual(validate(legacy, slot), 0)
+            self.assertEqual(validate(slot, legacy), 0)
+        for size in (0, 63, 257):
+            self.assertEqual(validate(('darwinboot-random-seed', bytes(size))), 0)
 
     def test_malformed_dram_fields(self):
         for properties, name in [([('dram-base', bytes(4))], 'chosen'),
