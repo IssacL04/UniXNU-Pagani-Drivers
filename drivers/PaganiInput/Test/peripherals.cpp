@@ -320,6 +320,7 @@ static void IODelay(unsigned us) {
     assert(us==PaganiDrv2StepUs);
     if (++lockDelays==lockReleaseAfter) __atomic_store_n(&sm8750_rpmh_drv2_owner,0u,__ATOMIC_RELEASE);
 }
+#include "TouchBoard.h"
 struct PowerHarness {
     PowerWindow rsc,cmddb;uint32_t sample=0;
     const char *phase="";

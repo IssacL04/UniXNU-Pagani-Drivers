@@ -18,7 +18,7 @@ extern "C" {
 
 #include "ReportTransport.h"
 #include "HidEvents.h"
-#include "Drv2Lock.h"
+#include "TouchBoard.h"
 #include "InputScript.h"
 #include "../BootProgress/PeripheralStatus.h"
 
@@ -38,19 +38,7 @@ __attribute__((weak)) volatile uint32_t pagani_screen_state;
 __attribute__((weak)) volatile uint32_t pagani_input_power_held;
 }
 
-static void dmaCache(void *bytes,size_t size,unsigned operation) {
-    uint64_t ctr;__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    uintptr_t line=4ULL<<((ctr>>16)&15),end=(uintptr_t)bytes+size;
-    for (uintptr_t at=(uintptr_t)bytes&~(line-1);at<end;at+=line) {
-        if (operation==0) __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
-        else if (operation==1) __asm__ volatile("dc civac, %0" :: "r"(at) : "memory");
-        else __asm__ volatile("dc ivac, %0" :: "r"(at) : "memory");
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
-}
-static void dmaClean(void *,void *p,size_t n) {dmaCache(p,n,0);}
-static void dmaCleanInval(void *,void *p,size_t n) {dmaCache(p,n,1);}
-static void dmaInval(void *,void *p,size_t n) {dmaCache(p,n,2);}
+#include "TouchDmaCache.h"
 
 class PaganiInput : public IOHIDDevice {
     OSDeclareDefaultStructors(PaganiInput)
@@ -190,30 +178,12 @@ class PaganiInput : public IOHIDDevice {
         observe("power map");
         if (!rsc.map(PAGANI_TOUCH_RSC,PAGANI_TOUCH_RSC_SIZE) ||
             !cmddb.map(PAGANI_CMD_DB,PAGANI_CMD_DB_SIZE)) return -12;
-        auto db=cmddb.io(),power=rsc.io();uint32_t addresses[2]={};
-        observe("power VDD lookup");
-        int rc=rpmh_vrm_address(&db,PAGANI_CMD_DB_SIZE,PAGANI_TOUCH_VDD,&addresses[0]);if (rc) return rc;
-        observe("power VCC lookup");
-        rc=rpmh_vrm_address(&db,PAGANI_CMD_DB_SIZE,PAGANI_TOUCH_VCC,&addresses[1]);if (rc) return rc;
-        observe("power resource");
-        if (addresses[0]!=PAGANI_TOUCH_VDD_VRM || addresses[1]!=PAGANI_TOUCH_VCC_VRM) return -71;
-        const unsigned millivolts[]={PAGANI_TOUCH_VDD_MV,PAGANI_TOUCH_VCC_MV};
-        // DRV-2 is shared with the A830 GPU votes: both rail requests go out under the DRV-2 lock.
-        observe("power lock");
-        uint32_t waits=0;rc=pagani_drv2_acquire(PaganiTouchDrv2Owner,IODelay,&waits);sample=waits;
-        if (rc) return rc;
-        for (unsigned i=0;i<2;++i) {
-            sample=addresses[i];observe(i?"power VCC":"power VDD");
-            rpmh_result result={};rc=sm8750_rpmh_vrm_enable(&power,addresses[i],millivolts[i],&result);
-            if (rc) {
-                pagani_drv2_release();
-                boot_progress_touch_power(addresses[i],result.hardware,result.tcs,result.status,
-                    result.command[0],result.command[1],result.command[2]);
-                return rc;
-            }
-        }
-        pagani_drv2_release();
-        IOSleep(PAGANI_TOUCH_POWER_MS);return 0;
+        return paganiTouchRails(cmddb.io(), rsc.io(), sample, IODelay, IOSleep,
+            [this](const char *stage) { observe(stage); },
+            [](uint32_t address, const rpmh_result &result) {
+                boot_progress_touch_power(address, result.hardware, result.tcs, result.status,
+                                          result.command[0], result.command[1], result.command[2]);
+            });
     }
     int setupTouch() {
         observe("GCC map");
@@ -242,22 +212,9 @@ class PaganiInput : public IOHIDDevice {
         auto serial=se.io();observe("SPI timing");
         rc=sm8750_spi_timing(&serial,PAGANI_TOUCH_CS_DELAY,PAGANI_TOUCH_WORD_DELAY,&sample);if (rc) return rc;
         rc=setupTouchPower();if (rc) return rc;
-        const unsigned gpios[]=PAGANI_TOUCH_PINS;
-        const unsigned drives[]=PAGANI_TOUCH_DRIVES;
-        for (unsigned i=0;i<6;++i) {
-            sample=gpios[i];observe("touch GPIO");
-            if (!pins[i].map(PAGANI_TLMM_GPIO(gpios[i]),0x1000)) return -12;
-            savedPins[i]=PeripheralWindow::read(&pins[i],0);
-            uint32_t cfg=(savedPins[i]&~0x3ffu)|(drives[i]<<6)|(i<4?4:0);
-            if (i==4) {
-                savedReset=PeripheralWindow::read(&pins[i],4)&2;
-                PeripheralWindow::write(&pins[i],4,2); // Set RESET high before enabling output.
-                cfg|=1u<<9;
-            }
-            PeripheralWindow::write(&pins[i],0,cfg);++pinsConfigured;
-        }
-        PeripheralWindow::write(&pins[4],4,0);IOSleep(PAGANI_TOUCH_RESET_MS);
-        PeripheralWindow::write(&pins[4],4,2);IOSleep(PAGANI_TOUCH_STARTUP_MS);
+        rc = paganiResetTouchPanel(pins, savedPins, savedReset, pinsConfigured, IOSleep,
+            [this](unsigned gpio) { sample = gpio; observe("touch GPIO"); });
+        if (rc) return rc;
         controller.bus={this,readTouch,writeTouch,sleepTouch};
         observe("TouchComm start");rc=s3910_start(&controller);
         observeTouch(rc);
@@ -401,11 +358,7 @@ class PaganiInput : public IOHIDDevice {
         if (timer) {timer->cancelTimeout();if (timerAdded) loop->removeEventSource(timer);}
         timerAdded=false;OSSafeReleaseNULL(timer);OSSafeReleaseNULL(loop);
         OSSafeReleaseNULL(touchEvents);
-        for (unsigned i=0;i<pinsConfigured;++i) {
-            if (i==4) PeripheralWindow::write(&pins[i],4,savedReset);
-            PeripheralWindow::write(&pins[i],0,savedPins[i]);
-        }
-        pinsConfigured=0;for (auto &pin:pins) pin.release();
+        paganiRestoreTouchPins(pins, savedPins, savedReset, pinsConfigured);
         releasePlusKey();
         if (se.base && spi.use_dma) PeripheralWindow::write(&se,SE_IRQ_EN,0);
         // shortcut: retain the exposed 8 KiB until reboot; DMA reset completion is not yet qualified on this board.

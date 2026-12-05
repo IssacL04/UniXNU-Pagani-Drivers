@@ -89,10 +89,18 @@ static void exercise(Device &device, Response response, unsigned version) {
         frame.insert(frame.end(), {static_cast<uint8_t>(i), 1, static_cast<uint8_t>(i + 20), 0, 50, 0});
     response(0x11, frame);
     response(0x11, std::vector<uint8_t>{0});
+    // GeniSpi issues two FSM resets on a DMA error. An early retry must not
+    // clock the next report or overwrite its pages while either reset is pending.
     auto pos = device.next;
+    uint8_t header[4];
+    model.spi.snap_valid = 1;
+    model.registers[SE_DMA_TX_IRQ_STAT / 4] = GENI_DMA_RESET_DONE;
+    assert(link.controller.bus.read(link.controller.bus.context, header, sizeof header) == GENI_ERR_TIMEOUT);
+    assert(device.next == pos && model.spi.snap_valid);
+    model.registers[SE_DMA_RX_IRQ_STAT / 4] = GENI_DMA_RESET_DONE;
     assert(!s3910_geni_poll(&link, 0) && pos == device.next);
     sink.busy = true;
-    assert(s3910_geni_poll(&link, 1) == -16 && link.has_pending);
+    assert(s3910_geni_poll(&link, 1) == -16 && link.has_pending && !model.spi.snap_valid);
     pos = device.next;
     assert(s3910_geni_poll(&link, 1) == -16 && device.next == pos);
     sink.busy = false;

@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "S3910Geni.h"
-#include <GeniSpi.h>
+#include "TouchGeniIdle.h"
 #include <string.h>
+
+static int transfer(struct s3910_geni *link, const uint8_t *tx, uint8_t *rx, size_t length) {
+    struct geni_spi *spi = link->spi;
+    if (spi->use_dma && spi->snap_valid) {
+        if (!pagani_spi_drained(spi)) return GENI_ERR_TIMEOUT;
+        spi->snap_valid = 0;
+    }
+    return geni_spi_transfer(spi, tx, rx, length, 0);
+}
 
 static int read_bytes(void *ctx, uint8_t *bytes, size_t length) {
     struct s3910_geni *link = ctx;
@@ -10,14 +19,14 @@ static int read_bytes(void *ctx, uint8_t *bytes, size_t length) {
     if (length > sizeof dummy) return -90;
     // The S3910 samples MOSI during reads. Clock ones for the entire CS assertion.
     memset(dummy, 0xff, length);
-    return geni_spi_transfer(link->spi, dummy, bytes, length, 0);
+    return transfer(link, dummy, bytes, length);
 }
 
 static int write_bytes(void *ctx, const uint8_t *bytes, size_t length) {
     struct s3910_geni *link = ctx;
     if (!bytes || !length) return GENI_ERR_PARAM;
     if (length > S3910_PAYLOAD_MAX + 7) return -90;
-    return geni_spi_transfer(link->spi, bytes, 0, length, 0);
+    return transfer(link, bytes, 0, length);
 }
 
 static void wait_ms(void *ctx, unsigned ms) {
