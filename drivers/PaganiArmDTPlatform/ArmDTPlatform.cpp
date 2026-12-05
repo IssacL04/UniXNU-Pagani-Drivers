@@ -25,6 +25,9 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/version.h>
+#if VERSION_MAJOR >= 24
+#include <IOKit/IONVRAM.h>
+#endif
 #include <pexpert/pexpert.h>
 
 #include "PlatformHalt.h"
@@ -78,7 +81,6 @@ public:
 private:
   unsigned haltMode;
   PsciConduit haltConduit;
-  bool hasNVRAMProxy (IOService *provider);
   bool createDeviceNubs (IOService *provider);
 };
 
@@ -94,10 +96,29 @@ const char *ArmDTPlatform::deleteList (void)
 
 const char *ArmDTPlatform::excludeList (void)
 {
+#if VERSION_MAJOR >= 24
+  // ConfigureIOKit already installed IODTNVRAM at /options. Creating an
+  // IOPlatformDevice from that entry would replace it in the device tree.
+  return "('options')";
+#else
   return "()";
+#endif
 }
 
-bool ArmDTPlatform::hasNVRAMProxy (IOService *provider)
+#if VERSION_MAJOR >= 24
+static bool hasBootNVRAM (IORegistryEntry *options)
+{
+  // RELEASE consumes the proxy bytes during IODTNVRAM::initImageFormat.
+  // Its common variables service is attached after the image has been loaded.
+  if (OSDynamicCast (IODTNVRAM, options) == nullptr) { return false; }
+  IORegistryEntry *common = options->childFromPath ("options-common", gIOServicePlane);
+  if (common == nullptr) { return false; }
+  bool ready = common->metaCast ("IODTNVRAMVariables") != nullptr;
+  common->release ();
+  return ready;
+}
+#else
+static bool hasNVRAMProxy (IOService *provider)
 {
   IORegistryEntry *chosen = provider->childFromPath ("chosen", gIODTPlane);
   if (chosen == nullptr) {
@@ -110,6 +131,7 @@ bool ArmDTPlatform::hasNVRAMProxy (IOService *provider)
   chosen->release ();
   return valid;
 }
+#endif
 
 bool ArmDTPlatform::createDeviceNubs (IOService *provider)
 {
@@ -439,6 +461,11 @@ bool ArmDTPlatform::configure (IOService *provider)
   IORegistryEntry *options = provider->childFromPath ("options", gIODTPlane);
   bool structure = (cpus != nullptr) && (bus != nullptr) &&
                    (defaults != nullptr) && (options != nullptr);
+#if VERSION_MAJOR >= 24
+  bool nvramReady = hasBootNVRAM (options);
+#else
+  bool nvramReady = hasNVRAMProxy (provider);
+#endif
   if (cpus != nullptr) { cpus->release (); }
   if (bus != nullptr) { bus->release (); }
   if (defaults != nullptr) { defaults->release (); }
@@ -447,8 +474,8 @@ bool ArmDTPlatform::configure (IOService *provider)
     IOLog ("ArmDTPlatform: required /cpus, /arm-io, /defaults or /options node is absent\n");
     return false;
   }
-  if (!hasNVRAMProxy (provider)) {
-    IOLog ("ArmDTPlatform: /chosen does not supply a usable CHRP NVRAM proxy\n");
+  if (!nvramReady) {
+    IOLog ("ArmDTPlatform: boot NVRAM unavailable\n");
     return false;
   }
   unsigned platformStage = 0;
@@ -457,9 +484,7 @@ bool ArmDTPlatform::configure (IOService *provider)
     platformStageReset ();
   }
 
-  // The inherited implementation publishes real IODTNVRAM from /chosen,
-  // then attaches the CPU and top-level nubs. No identity or resource is
-  // invented here; failure is returned instead of replaced with a stub.
+  // The inherited implementation publishes IODTNVRAM and the CPU and top-level nubs.
   if (!IODTPlatformExpert::configure (provider)) {
     return false;
   }
