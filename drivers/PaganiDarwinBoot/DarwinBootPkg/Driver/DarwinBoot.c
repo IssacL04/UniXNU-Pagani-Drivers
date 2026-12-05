@@ -532,6 +532,32 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
 
 STATIC
 EFI_STATUS
+ReserveStaticTrustCache (KERNEL *Kernel, UINT32 CpuSubtype, UINTN Size, UINT64 *WindowOffset)
+{
+  UINT64 LowestSegment;
+  UINT64 CacheBase;
+  UINTN  Index;
+
+  *WindowOffset = MAX_UINT64;
+  if ((Size == 0) || ((CpuSubtype & 0x00ffffff) != 2)) { return EFI_SUCCESS; }
+
+  // Darwin 24 maps the static cache below the first KC segment as read-only
+  // and non-executable. Keep even a partial last software page off the image.
+  LowestSegment = MAX_UINT64;
+  for (Index = 0; Index < Kernel->Count; Index++) {
+    LowestSegment = MIN (LowestSegment, Kernel->Segments[Index].Address);
+  }
+  LowestSegment &= ~(UINT64)(SIZE_16KB - 1);
+  if (Size > LowestSegment) { return EFI_LOAD_ERROR; }
+  CacheBase = (LowestSegment - Size) & ~(UINT64)(SIZE_16KB - 1);
+  if (CacheBase == 0) { return EFI_LOAD_ERROR; }
+  Kernel->Base = CacheBase & ~(UINT64)(BLOCK_SIZE - 1);
+  *WindowOffset = CacheBase - Kernel->Base;
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
 AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address)
 {
   EFI_MEMORY_DESCRIPTOR *Map;
@@ -625,6 +651,7 @@ Boot (
   BOOLEAN                         KeepPacked;
   UINTN                           TrustCacheOffset;
   UINT64                          TrustCacheAddress;
+  UINT64                          TrustCacheWindowOffset;
   DARWIN_BOOT_ARGS                *Args;
   EFI_MEMORY_DESCRIPTOR           *Map;
   UINTN                           Capacity;
@@ -709,6 +736,9 @@ Boot (
     Status = EFI_COMPROMISED_DATA;
     goto Fail;
   }
+  Status = ReserveStaticTrustCache (&Kernel, U32 ((UINT8 *)Image + 8), TrustCacheSize, &TrustCacheWindowOffset);
+  if (EFI_ERROR (Status)) { goto Fail; }
+  if (Kernel.End - Kernel.Base > WindowSize - BLOCK_SIZE) { Status = EFI_BAD_BUFFER_SIZE; goto Fail; }
   Status = ReadBootVideo (Video);
   if (EFI_ERROR (Status)) { goto Fail; }
   Status = AllocateWindow (&Kernel, WindowSize, &Address);
@@ -718,7 +748,12 @@ Boot (
   RamdiskAddress = ALIGN_VALUE (TreeAddress + TreeSize, EFI_PAGE_SIZE);
   RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
   TrustCacheAddress = RamdiskAddress + RamdiskBytes;
-  Used = ALIGN_VALUE (TrustCacheAddress + TrustCacheSize, SIZE_16KB) - Address;
+  if (TrustCacheWindowOffset == MAX_UINT64) {
+    Used = ALIGN_VALUE (TrustCacheAddress + TrustCacheSize, SIZE_16KB) - Address;
+  } else {
+    Used = ALIGN_VALUE (RamdiskAddress + RamdiskBytes, SIZE_16KB) - Address;
+    TrustCacheAddress = Address + TrustCacheWindowOffset;
+  }
   if (Used > WindowSize - BLOCK_SIZE) { Status = EFI_BAD_BUFFER_SIZE; goto Fail; }
   ZeroMem ((VOID *)(UINTN)Address, (UINTN)Used);
   for (Index = 0; Index < Kernel.Count; Index++) {
