@@ -714,7 +714,7 @@ static void report(SnsCore *c, unsigned conn, const SscQmi *m)
     if (ssc_qmi_report(m, &has_client, &client, &message, &length) || ssc_events_open(&events, message, length)) {c->malformed++; return;}
     k->reports++;
     c->reports++;
-    if (has_client && k->has_client && client != k->client_id) c->unexpected++;
+    if (has_client && k->has_client && client != k->client_id) {c->unexpected++; return;}
     if (conn == SNS_CONN_LOOKUP || conn == SNS_CONN_LIST) {
         if (events.has_suid && !ssc_suid_equal(&events.suid, &ssc_suid_lookup)) {c->unexpected++; return;}
         while ((r = ssc_events_next(&events, &e)) == 1) lookup_event(c, conn, &e);
