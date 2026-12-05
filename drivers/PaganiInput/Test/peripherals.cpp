@@ -6,7 +6,7 @@
 #include <map>
 #include <utility>
 #include <vector>
-#include "Buttons.h"
+#include "ButtonHardware.h"
 #include "S3910.h"
 #include "Reports.h"
 #include <GeniSpi.h>

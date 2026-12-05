@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "OriginalHidDeviceABI.h"
 #include "Mapping.h"
-#include "Buttons.h"
+#include "ButtonHardware.h"
 #include <PaganiPeripherals.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
@@ -159,24 +159,9 @@ class PaganiInput : public IOHIDDevice {
     int setupButtons() {
         observe("SPMI map");
         if (!core.map(PAGANI_SPMI_CORE,0x3000) || !cnfg.map(PAGANI_SPMI_CNFG,0x4000) || !obs.map(PAGANI_SPMI_OBS,0x80000)) return -12;
-        auto c=core.io(),f=cnfg.io();
-        observe("SPMI channels");
-        pon=spmi_find(&c,&f,PAGANI_PON_PPID,PAGANI_SPMI_EE);
-        gpio=spmi_find(&c,&f,PAGANI_GPIO_PPID,PAGANI_SPMI_EE);
-        sample=((uint32_t)pon<<16)|((uint32_t)gpio&0xffff);
-        if (pon<0 || gpio<0) return -19;
-        auto o=obs.io();uint8_t subtype=0,type=0,mode=0,enable=0;
-        observe("PON subtype");
-        int rc=spmi_read8(&o,PAGANI_SPMI_EE,pon,5,&subtype);sample=subtype;
-        if (rc || subtype!=9) return rc?rc:-19;
-        observe("GPIO type");rc=spmi_read8(&o,PAGANI_SPMI_EE,gpio,4,&type);sample=type;
-        if (rc || type!=0x10) return rc?rc:-19;
-        observe("GPIO subtype");rc=spmi_read8(&o,PAGANI_SPMI_EE,gpio,5,&subtype);sample=subtype;
-        if (rc || subtype<0x10 || subtype>0x13) return rc?rc:-19;
-        observe("GPIO mode");rc=spmi_read8(&o,PAGANI_SPMI_EE,gpio,0x40,&mode);sample=mode;
-        if (rc || (mode&3)) return rc?rc:-19;
-        observe("GPIO enable");rc=spmi_read8(&o,PAGANI_SPMI_EE,gpio,0x46,&enable);sample=enable;
-        if (rc || !(enable&0x80)) return rc?rc:-19;
+        int rc=paganiFindButtonChannels(core.io(),cnfg.io(),obs.io(),pon,gpio,sample,
+            [this](const char *stage) {observe(stage);});
+        if (rc) return rc;
         setupPlusKey();
         return 0;
     }
@@ -184,34 +169,22 @@ class PaganiInput : public IOHIDDevice {
     // cleanup. Without it the ring/silent switch stays at ring and the other keys still start.
     void setupPlusKey() {
         observe("Plus key");
-        if (!plusKey.map(PAGANI_TLMM_GPIO(PAGANI_PLUS_KEY_GPIO),0x1000)) return;
-        plusSaved=PeripheralWindow::read(&plusKey,0);
-        uint32_t config=pagani_plus_key_config(plusSaved);
-        PeripheralWindow::write(&plusKey,0,config);plusConfigured=true;
-        sample=PeripheralWindow::read(&plusKey,0);
-        if ((sample&0x3ff)!=(config&0x3ff)) releasePlusKey();
+        paganiSetupPlusKey(plusKey,plusConfigured,plusSaved,sample);
     }
-    void releasePlusKey() {
-        if (plusConfigured) PeripheralWindow::write(&plusKey,0,plusSaved);
-        plusConfigured=false;plusKey.release();
-    }
+    void releasePlusKey() {paganiReleasePlusKey(plusKey,plusConfigured,plusSaved);}
     // One poll: PMIC levels over SPMI and the Plus key from TLMM. A changed report goes out at once and a failed send is
     // retried. The elements start at 0 (silent), so the first poll reports ring before backboardd copies the switch level.
     void pollButtons(uint64_t ms) {
-        uint8_t p=0,g=1;auto io=obs.io();
-        int rc=spmi_read8(&io,PAGANI_SPMI_EE,pon,0x10,&p);
-        if (!rc) rc=spmi_read8(&io,PAGANI_SPMI_EE,gpio,0x10,&g);
-        uint32_t level=plusConfigured?PeripheralWindow::read(&plusKey,4)&1:1;
-        uint8_t valid=(uint8_t)((rc?0:PAGANI_KEYS_PMIC)|(plusConfigured?PAGANI_KEY_PLUS:0));
-        uint8_t report=pagani_keys_step(&keys,valid,pagani_buttons(p,g,level),ms);
+        const auto input=paganiReadButtons(obs.io(),pon,gpio,plusKey,plusConfigured,keys,ms);
+        uint8_t report=input.report;
         // What the PMIC sees, so before the script's keys, and only what a read confirmed: a failed read lets the key go in the report, not here.
         if (keys.filter.known&PAGANI_KEY_POWER) __atomic_store_n(&pagani_input_power_held,(report&PAGANI_KEY_POWER)?1u:0u,__ATOMIC_RELAXED);
         report=pagani_script_keys(report,ms);   // InputScript.h: unchanged unless an input script is armed
-        sample=pagani_keys_sample(p,g,level,keys.ringer.ring,plusConfigured);
+        sample=input.diagnostic;
         if (report!=lastButtons) {
             uint8_t bytes[]={2,report};
             if (send(bytes,sizeof bytes)) {lastButtons=report;__atomic_fetch_add(&pagani_input_key_events,1u,__ATOMIC_RELAXED);}
-        } else observe("PMIC sample",rc);
+        } else observe("PMIC sample",input.status);
     }
     int setupTouchPower() {
         observe("power map");
