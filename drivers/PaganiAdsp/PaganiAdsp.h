@@ -75,6 +75,12 @@ PaganiAdspChannel *pagani_adsp_channel_config(const PaganiAdspChannelConfig *con
 /* Queues one message (copied). PaganiAdspOk or one of the results above. Any thread except inside a callback holding a client lock the
  * callback also takes. */
 int pagani_adsp_send(PaganiAdspChannel *channel, const void *data, uint32_t length);
+/* For an exclusively session-bound channel: take its open generation (zero
+ * while closed), then enqueue against that generation. A close discards its
+ * outstanding queue. These two functions require the native PaganiAdsp archive.
+ * Do not mix ordinary and generation-bound sends on this channel. */
+uint32_t pagani_adsp_channel_generation(PaganiAdspChannel *channel);
+int pagani_adsp_send_in_generation(PaganiAdspChannel *channel, uint32_t generation, const void *data, uint32_t length);
 /* 1 while the channel is open. */
 int pagani_adsp_channel_up(const PaganiAdspChannel *channel);
 

@@ -10,11 +10,12 @@
  *
  * Transport. One GLINK channel, "fastrpcglink-apps-dsp" (the DSP opens it). An invoke is a 40-byte message
  *   s32 pid, s32 tid, u64 ctx, u32 handle, u32 sc, u64 addr, u64 size
- * answered by { u64 ctx, s32 retval } (longer forms exist; the first twelve bytes are the same). ctx: our number << 8 | the PD (2: the
- * sensors PD). sc: attr << 29 | method << 24 | in buffers << 16 | out buffers << 8 | in handles << 4 | out handles. addr: the buffer of the
- * invoke's metadata: the context bank in bits 39:32 (compute-cb@2 of the 13T's devicetree: reg 4, pd-type 3 for the sensors PD, stream
- * ids 0x1004/0x1044 in the apps SMMU) over the DMA address, which is the physical address here: those streams are in pass-through
- * (the same planner as UFS, touch and speaker) and the DSP takes 32-bit addresses, so the arena lies below 4 GiB, outside XNU's memory.
+ * A v1 reply carries u64 ctx and s32 retval. A v2 reply also carries flags, an early-wake estimate and a version.
+ * The job number occupies bits 63:16, the context ID bits 15:6, and the sensor PD uses message index 2.
+ * An early reply finishes only when the DSP signals completion or publishes its shared poll word.
+ * sc: attr << 29 | method << 24 | in buffers << 16 | out buffers << 8 | in handles << 4 | out handles.
+ * The metadata address combines a 32-bit device DMA address with context bank 4 in bits 39:32.
+ * On Darwin 24 the sensor IOMapper supplies the DMA address for the CPU-backed arena.
  * The metadata, for n = in + out buffers (each array packed):
  *   n { u64 pv, u64 len }, n { u32 num, u32 pgidx }, n { u64 addr, u64 size }, 16 u64 fds, 64 u32 crcs
  * a buffer's pages are { addr & ~0xfff, whole 4 KiB pages }, the low twelve bits of pv its offset in the first one.
@@ -79,24 +80,23 @@ typedef struct {
     void (*trace)(void *context, const char *line);
     /* What was written to the arena is visible to the DSP (a barrier). */
     void (*publish)(void *context);
-    /* Once, before the first attach: the sensors PD's streams in pass-through. 0, or the error that stops the service. Late on purpose: the
-     * SMMU planner has no lock, and by then the boot's other users (UFS, touch) have long finished theirs. */
+    /* Optional platform preparation before the first attach. A translated arena is already mapped by its owner. */
     int (*prepare)(void *context);
     /* The pack file: its size (SsrPack*). */
     int (*pack_size)(void *context, uint64_t *size);
     /* length bytes at offset into normal memory: 0, or nonzero. */
     int (*pack_read)(void *context, uint64_t offset, void *to, uint32_t length);
-    /* Memory for the pack's table, never freed. */
+    /* Memory for the pack table, valid for the lifetime of the service. */
     void *(*alloc)(void *context, uint32_t bytes);
 } SsrOps;
 
 typedef struct {
-    uint8_t *arena;                    /* mapped uncached: everything the DSP sees */
-    uint64_t arena_pa;                 /* physical, below 4 GiB */
+    uint8_t *arena;                    /* CPU mapping of the DSP-visible arena */
+    uint64_t arena_pa;                 /* device-visible page-aligned base below 4 GiB (an IOVA for a translated stream) */
     uint32_t arena_size;
     uint8_t *bounce;                   /* SSR_BOUNCE bytes of normal memory */
     uint32_t process;                  /* our process id on the DSP */
-    uint32_t bank;                     /* the context bank (SSR_CONTEXT_BANK; Linux takes the first free one, so 3 is worth a try too) */
+    uint32_t bank;                     /* context bank selected by the board */
     uint32_t log;                      /* 0 failures, 1 rationed, 2 more */
 } SsrConfig;
 
@@ -123,13 +123,14 @@ typedef struct {
     const SsrOps *ops;
     SsrConfig cfg;
     /* set on the DSP thread, read here */
-    volatile uint32_t link_up, link_changes, responses;
-    volatile uint64_t response_ctx;
-    volatile int32_t response_value;
+    volatile uint32_t link_up, link_changes;
+    uint64_t active_ctx, response_ctx, early_ctx;
+    int32_t response_value, early_value;
     /* the thread's */
     int phase;
-    uint32_t seen_changes, seen_responses;
-    uint32_t next_id, stray;
+    uint32_t seen_changes;
+    uint64_t next_job;
+    int keep_dma_until_completion;    /* translated arena: retain outstanding DMA across a response timeout */
     uint64_t started_ms, retry_at, pack_since;
     uint32_t tries;
     int pack_done, prepared;

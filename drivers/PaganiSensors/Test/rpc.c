@@ -158,6 +158,42 @@ static void views(uint64_t addr, uint64_t size, uint32_t n, View *out)
     }
 }
 
+static void extended_reply(uint64_t ctx, int32_t value, uint32_t flags, uint32_t version)
+{
+    uint8_t r[24] = {0};
+    wr64(r, ctx);
+    wr32(r + 8, (uint32_t)value);
+    wr32(r + 12, flags);
+    wr32(r + 20, version);
+    ssr_core_receive(&core, r, sizeof r);
+}
+
+static void response_formats(void)
+{
+    const uint64_t ctx = 0x10040;
+    uint8_t r[24] = {0};
+    core.active_ctx = ctx;
+    wr64(r, ctx | 2);
+    for (unsigned n = 0; n < 24; ++n)
+        if (n != 12 && n != 16) ssr_core_receive(&core, r, n);
+    extended_reply(ctx | 2, -1, 3, 1);
+    extended_reply(ctx | 2, -1, 2, 2);
+    extended_reply(ctx | 2, -1, 4, 2);
+    extended_reply(ctx + 0x10000, -1, 3, 2);
+    CHECK(!core.response_ctx && !core.early_ctx);
+    extended_reply(ctx, 7, 1, 2);
+    extended_reply(ctx, 6, 1, 2);
+    CHECK(core.early_ctx == ctx && core.early_value == 7 && !core.response_ctx);
+    extended_reply(ctx, -123, 3, 2);
+    extended_reply(ctx | 2, 0, 0, 2);
+    CHECK(core.response_ctx == ctx && core.response_value == -123);
+    core.active_ctx += 0x10000;
+    extended_reply(ctx | 2, 0, 3, 2);
+    wr64(r, core.active_ctx);
+    wr32(r + 8, 17);
+    ssr_core_receive(&core, r, 16);
+    CHECK(core.response_ctx == core.active_ctx && core.response_value == 17);
+}
 static void respond(uint64_t ctx, int32_t value)
 {
     uint8_t r[12];
@@ -182,7 +218,7 @@ static int op_send(void *x, const uint8_t *m, uint32_t length)
         memcpy(first_message, m, 40);
         memcpy(first_metadata, arena, 40);
     }
-    CHECK((ctx & 0xff) == SSR_PD_SENSORS && ctx >> 8 && ctx >> 16 == 0 && tid == PROCESS && !(sc & 0xff) && !(sc >> 29));
+    CHECK((ctx & 15) == SSR_PD_SENSORS && ((ctx >> 6) & 1023) == 1 && (ctx >> 16) && tid == PROCESS && !(sc & 0xff) && !(sc >> 29));
     if (in + out) views(addr, size, in + out, v);
     else CHECK(!addr && !size);
     if (dsp.order < 8) dsp.last_order[dsp.order++] = handle << 8 | method;
@@ -192,7 +228,11 @@ static int op_send(void *x, const uint8_t *m, uint32_t length)
         if (dsp.ignore_attach) {dsp.ignore_attach--; return 0;}
         if (dsp.refuse_attach) {dsp.refuse_attach--; respond(ctx, 0x8000);  return 0;}
         dsp.attached = rd32(v[0].p);
-        respond(ctx, 0);
+        /* V2 may complete through the shared word after an early reply. */
+        uint8_t *poll = arena + 40 + 16 * 8 + 64 * 4;
+        CHECK(!rd32(poll));
+        extended_reply(ctx, 42, 1, 2);
+        wr32(poll, 0xdecaf);
         return 0;
     }
     if (handle == 1 && method == 4) {                    /* mmap: 2 in, 1 out; the pages the service took from its heap */
@@ -572,7 +612,7 @@ static void bring_up(void)
     /* the byte layout of the attach: the message and its metadata, as the facts say them (the context bank in bits 39:32, one in buffer) */
     {
         uint8_t expected[64];
-        const uint32_t n = hex("00 00 00 00  92 10 00 00  02 01 00 00 00 00 00 00  01 00 00 00  00 00 01 00"
+        const uint32_t n = hex("00 00 00 00  92 10 00 00  42 00 01 00 00 00 00 00  01 00 00 00  00 00 01 00"
                                "00 00 10 d0 04 00 00 00  00 10 00 00 00 00 00 00", expected, sizeof expected);
         CHECK(same_bytes(first_message, 40, expected, n));
         const uint32_t k = hex("00 04 10 d0 00 00 00 00  04 00 00 00 00 00 00 00  01 00 00 00 00 00 00 00"
@@ -941,7 +981,7 @@ static void fuzz(void)
         seed = seed * 1103515245u + 12345u;
         const uint32_t method = methods[(seed >> 16) % (sizeof methods / sizeof methods[0])];
         seed = seed * 1103515245u + 12345u;
-        const uint32_t sc = (method > 30 ? 31u : method) << 24 | ((seed >> 8) & 7) << 16 | ((seed >> 12) & 7) << 8 | ((seed >> 20) & 31) == 0;
+        const uint32_t sc = (method > 30 ? 31u : method) << 24 | ((seed >> 8) & 7) << 16 | ((seed >> 12) & 7) << 8 | (((seed >> 20) & 31) == 0);
         const uint32_t handle = (seed >> 16) & 3;
         release_next2(0, blob, n, handle, sc);
         CHECK(await_next2());
@@ -1097,6 +1137,7 @@ static void tool_pack(const char *path)
 
 int main(int argc, char **argv)
 {
+    response_formats();
     arena = malloc(SSR_ARENA_BYTES);
     CHECK(arena);
     paths();

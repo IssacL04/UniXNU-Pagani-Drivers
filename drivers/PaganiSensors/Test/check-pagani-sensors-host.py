@@ -13,6 +13,7 @@
            orientation service and its plug-in's methods, the MobileGestalt node plan
   rpc      the FastRPC reverse file service against a simulated DSP (its own reading of the public layouts: bring-up, every apps_std
            call, apps_mem, failures, the link, a fuzz of the DSP's blobs) and the file pack, with a pack from scripts/make-sensor-pack.py
+  rpc-files the Darwin 24 file worker, mounted pack and translated DMA lifecycle with a modeled GLINK peer
   stack    the manager on PaganiAdsp's real IPC router client ports against a DSP-side router and hub
   qrtr     PaganiAdsp's router client ports and router hooks (../PaganiAdsp/Test/qrtr_client.c)
   weak     the weak defaults of PaganiAdsp.h's client API and of PaganiSensors.h
@@ -105,15 +106,49 @@ def pack_tool(directory):
                            '--add', f'/vendor/extra/added={directory / "added"}'], capture_output=True, text=True)
     if done.returncode or 'skipped vendor/etc/sensors/escape' not in done.stderr:
         sys.exit(f'FAIL: make-sensor-pack: {done.stdout}{done.stderr}')
+    root = directory / 'Data'
+    root.mkdir()
+    install = [sys.executable, str(tool), '--dump', str(directory), '--data-root', str(root),
+               '--library-path', '/vendor/dsp/sensors;/x', '--add', f'/vendor/extra/added={directory / "added"}']
+    subprocess.run(install, check=True, capture_output=True)
+    installed = root / 'ngpu/sensors/pack.bin'
+    if installed.read_bytes() != pack.read_bytes() or installed.stat().st_mode & 0o077:
+        sys.exit('FAIL: installed sensor pack bytes or mode')
+    installed.parent.rename(root / 'saved')
+    outside = directory / 'outside'
+    outside.mkdir()
+    installed.parent.symlink_to(outside, target_is_directory=True)
+    if not subprocess.run(install, capture_output=True).returncode or (outside / 'pack.bin').exists():
+        sys.exit('FAIL: followed a directory symlink while installing the sensor pack')
     (directory / 'evil').mkdir()
     with tarfile.open(directory / 'evil/vendor-etc-sensors.tar', 'w') as tar:
-        member(tar, 'vendor/../../etc/passwd', b'x')
+        member(tar, '../outside', b'x')
     done = subprocess.run([sys.executable, str(tool), '--dump', str(directory / 'evil'), '--out', str(directory / 'evil.bin')],
                           capture_output=True, text=True)
     if not done.returncode or 'unsafe member name' not in done.stderr or (directory / 'evil.bin').exists():
         sys.exit(f'FAIL: make-sensor-pack took an unsafe name: {done.stdout}{done.stderr}')
     print('PASS make-sensor-pack: links, soc0, the additions, unsafe names refused')
     return pack
+
+
+def rpc_files(out):
+    includes = out / 'xnu-headers'
+    for header in ('IOKit/IOLib.h', 'IOKit/IOBufferMemoryDescriptor.h', 'IOKit/IOMapper.h', 'sys/vnode.h', 'sys/fcntl.h',
+                   'kern/clock.h', 'kern/thread.h', 'libkern/c++/OSData.h', 'pexpert/pexpert.h'):
+        path = includes / header
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    objects = []
+    for source in ('SensorsRpc', 'SensorsPack'):
+        obj = out / (source + '.o')
+        subprocess.run(['cc', *CFLAGS, '-c', DRIVER / (source + '.c'), '-o', obj], check=True)
+        objects.append(obj)
+    exe = out / 'rpc-files'
+    subprocess.run(['c++', '-std=c++17', *CFLAGS[1:], '-I', includes, '-I', ADSP,
+                    HERE / 'rpc-files.cpp', *objects, '-o', exe], check=True)
+    inputs = out / 'worker-inputs'
+    inputs.mkdir()
+    check_output(exe, pack_tool(inputs))
 
 
 def main():
@@ -136,6 +171,7 @@ def main():
                             personalities(out / 'personalities.xml')),
             'rpc': lambda: check_output(build(out, 'rpc', [HERE / 'rpc.c'] + drv(['SensorsRpc.c', 'SensorsPack.c']), ['-D_DARWIN_C_SOURCE']),
                                         pack_tool(out)),
+            'rpc-files': lambda: rpc_files(out),
             'stack': lambda: check_output(build(out, 'stack', [HERE / 'stack.c'] + drv(CORE) + adsp(ADSP_PORTABLE))),
             'qrtr': lambda: check_output(build(out, 'qrtr_client', [ADSP / 'Test/qrtr_client.c'] + adsp(ADSP_PORTABLE))),
             'weak': lambda: check_output(build(out, 'weak', [HERE / 'weak.c'])),

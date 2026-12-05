@@ -19,15 +19,20 @@ publish a separate IOHIDDevice. Feature report 1 carries the report interval in
 microseconds. Input report 2 carries X, Y and Z in g, rad/s or µT respectively.
 The HID physical range is ±16384 in those units.
 
-Run the session on the QRTR provider's serial worker. Pass service 400
-snapshots to `server`, and queue each incoming packet with its generation and
-Mach arrival time for `receive`. The provider schedules `tick` on HID demand
-changes and at the returned timer deadline. The session attaches and starts
-one HID child per discovered motion sensor. A service restart retires the
-children and clears their demand before discovery starts again. Call `stop`
-on the worker before releasing the transport. The physical Darwin 24 QRTR
-provider and hardware validation are pending. The boot arguments
-below apply to the 21H461 driver.
+With `XNU_NATIVE_UFS=1 XNU_PAGANI_ADSP=1 XNU_PAGANI_MOTION=1`, the board also
+links `PaganiMotionHub` and `PaganiSensorFiles`. The hub uses four QRTR ports for
+service 400. It records each packet's Mach arrival time and retires HID children
+when the service restarts. Boot argument `pagani-adsp=1` enables the DSP.
+
+The file service requires an IOMapper on the board's `adsp-sensor-dma` provider.
+It maps an 8 MiB coherent buffer to a contiguous 32-bit device address for
+context bank 4. It serves a snapshot of the Data volume's
+`/private/var/ngpu/sensors/pack.bin`. Install a pack from the phone's Android
+sensor dump with `scripts/make-sensor-pack.py --dump DIR --data-root MOUNT`.
+The translated mapper provider, device-specific calibration and a capture of
+the first DSP attach, file open and motion sample remain hardware bring-up work.
+
+The following boot arguments and fixed-memory layout apply to the 21H461 driver.
 
 ## Boot arguments
 

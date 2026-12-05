@@ -150,6 +150,8 @@ struct PaganiAdspChannel {
     uint8_t *storage;                   /* intent_count buffers of intent_size */
     uint8_t *queue;                     /* depth slots: length word, then max_message bytes */
     uint32_t head, count;               /* registry lock */
+    uint32_t generation;                /* advances on each open */
+    int discard_on_close;               /* session-bound sends on this channel */
     QcomGlinkChannel *glink;            /* DSP thread */
     volatile uint32_t up;               /* last state reported to the client */
     uint32_t sent, deferred, dropped;

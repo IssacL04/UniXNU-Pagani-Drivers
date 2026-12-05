@@ -645,7 +645,18 @@ static void crash_while_running(void)
     pagani_adsp_core_init(&core, &ops, &(PaganiAdspConfig){0, 0, {"modem_a", "modem_b"}, 2, "image", retry, 3, 0}, (volatile uint8_t *)smem, SMEM_SIZE);
     register_clients();
     CHECK(pagani_adsp_core_boot(&core) == 1);
+    run_for(100);
+    const uint32_t generation = pagani_adsp_channel_generation(audio_channel);
+    CHECK(generation && !pagani_adsp_channel_generation(NULL));
+    CHECK(pagani_adsp_send_in_generation(audio_channel, generation + 1, "x", 1) == PaganiAdspDown);
+    CHECK(pagani_adsp_send_in_generation(audio_channel, generation, "x", 1) == PaganiAdspOk);
+    CHECK(audio_channel->count == 1);
+    /* Deliver the fatal SMP2P event before the pending send gets pumped. */
+    dsp.fatal_at = now_ms;
+    dsp_step();
     run_for(1000);
+    CHECK(!pagani_adsp_channel_generation(audio_channel) && !audio_channel->count && audio_channel->dropped == 1);
+    CHECK(pagani_adsp_send_in_generation(audio_channel, generation, "x", 1) == PaganiAdspDown);
     CHECK(core.status.crashed && battery.downs == 1 && audio.downs == 1 && !strcmp(core.status.note, "crash: adsp: wdog bite"));
     CHECK(pagani_adsp_core_send(&core, battery_channel, "x", 1) == PaganiAdspDown);
     CHECK(logged("crash: adsp: wdog bite") && logged("DSP fatal error while running"));

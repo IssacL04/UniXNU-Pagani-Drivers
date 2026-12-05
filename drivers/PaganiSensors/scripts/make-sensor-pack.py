@@ -17,6 +17,8 @@ From DIR, all optional but at least one must be there:
 
 Archives are only read, never extracted; a member with an unsafe name is refused."""
 import argparse
+import os
+import secrets
 import struct
 import sys
 import tarfile
@@ -33,7 +35,7 @@ def fail(message):
 
 def clean(name):
     """A tar member's name as an absolute device path; refuses what could escape."""
-    path = PurePosixPath('/' + name.lstrip('./'))
+    path = PurePosixPath('/' + name.lstrip('/'))
     if '..' in path.parts or any(c < ' ' or c == '\x7f' for c in str(path)):
         fail(f'unsafe member name {name!r}')
     return str(path)
@@ -41,13 +43,13 @@ def clean(name):
 
 def add_tar(files, tar_path, skipped):
     with tarfile.open(tar_path) as tar:
-        members = {m.name.lstrip('./'): m for m in tar.getmembers()}
+        members = {clean(m.name).lstrip('/'): m for m in tar.getmembers()}
         for name, member in members.items():
             target = member
             for _ in range(8):                               # a link inside the archive is served as what it points to
                 if target is None or not (target.issym() or target.islnk()):
                     break
-                base = PurePosixPath('/' + name).parent if target.issym() else PurePosixPath('/')
+                base = PurePosixPath(clean(target.name)).parent if target.issym() else PurePosixPath('/')
                 link = target.linkname
                 resolved = PurePosixPath(link) if link.startswith('/') else base / link
                 parts = []
@@ -113,10 +115,46 @@ def pack(files):
     return header + head + b''.join(data)
 
 
+def install(data_root, blob):
+    """Install under a mounted Data root. Resolve every directory relative to its open parent."""
+    if len(blob) > 16 << 20:
+        fail('pack exceeds the 16 MiB PKX110 Data seed limit')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(data_root, flags)
+    try:
+        for name in ('ngpu', 'sensors'):
+            try:
+                os.mkdir(name, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        temp = '.pack-' + secrets.token_hex(12)
+        output = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+        try:
+            with os.fdopen(output, 'wb') as stream:
+                stream.write(blob)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, 'pack.bin', src_dir_fd=fd, dst_dir_fd=fd)
+            os.fsync(fd)
+        finally:
+            try:
+                os.unlink(temp, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+    finally:
+        os.close(fd)
+    return data_root / 'ngpu/sensors/pack.bin'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--dump', type=Path, required=True, help='the directory of the Android dump')
-    parser.add_argument('--out', type=Path, required=True)
+    output = parser.add_mutually_exclusive_group(required=True)
+    output.add_argument('--out', type=Path)
+    output.add_argument('--data-root', type=Path, help='install the pack under an already mounted PKX110 Data volume')
     parser.add_argument('--libs', action='store_true', help='also dsp-libs.tar')
     parser.add_argument('--library-path', help="Android's ADSP_LIBRARY_PATH")
     parser.add_argument('--add', action='append', default=[], metavar='DEVICE=FILE', help='one more file, by its device path')
@@ -133,7 +171,7 @@ def main():
         device, separator, source = item.partition('=')
         if not separator or not device.startswith('/'):
             fail(f'--add {item}: DEVICE=FILE with an absolute device path')
-        files[device] = Path(source).read_bytes()
+        files[clean(device)] = Path(source).read_bytes()
     if args.library_path:
         files['/.pagani/library_path'] = args.library_path.encode()
     if not files:
@@ -142,7 +180,11 @@ def main():
         if needed not in files:
             print(f'make-sensor-pack: warning: no {needed}: the sensor PD will not find its registry configuration', file=sys.stderr)
     blob = pack(files)
-    args.out.write_bytes(blob)
+    if args.data_root:
+        destination = install(args.data_root, blob)
+    else:
+        destination = args.out
+        destination.write_bytes(blob)
     if args.list:
         for name in sorted(files):
             print(f'{len(files[name]):9} {name}')
@@ -150,7 +192,7 @@ def main():
         print('make-sensor-pack: skipped ' + line, file=sys.stderr)
     if len(blob) > WARN_BYTES:
         print(f'make-sensor-pack: warning: {len(blob)} bytes: the 192 MiB payload has only a few MB to spare', file=sys.stderr)
-    print(f'{args.out}: {len(files)} files, {len(blob)} bytes')
+    print(f'{destination}: {len(files)} files, {len(blob)} bytes')
 
 
 if __name__ == '__main__':

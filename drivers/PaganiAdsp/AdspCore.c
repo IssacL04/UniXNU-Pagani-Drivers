@@ -717,7 +717,15 @@ static void glue_state(void *context, QcomGlinkChannel *glink, int up)
     PaganiAdspChannel *ch = (PaganiAdspChannel *)context;
     PaganiAdspCore *c = ch->core;
     PaganiText t;
+    c->ops->lock(CTX);
+    if (up) {
+        if (!++ch->generation) ++ch->generation;
+    } else if (ch->discard_on_close) {
+        ch->dropped += ch->count;
+        ch->head = ch->count = 0;
+    }
     __atomic_store_n(&ch->up, up ? 1u : 0u, __ATOMIC_RELEASE);
+    c->ops->unlock(CTX);
     line_begin(c, &t, "channel ");
     pagani_text_str(&t, ch->name);
     pagani_text_str(&t, up ? " up" : " down");
@@ -896,6 +904,31 @@ int pagani_adsp_core_send(PaganiAdspCore *c, PaganiAdspChannel *ch, const void *
     if (!c) return PaganiAdspArgument;
     c->ops->lock(CTX);
     const int rc = pagani_adsp_core_enqueue_locked(c, ch, data, length);
+    c->ops->unlock(CTX);
+    if (rc == PaganiAdspOk && c->ops->wake) c->ops->wake(CTX);
+    return rc;
+}
+
+uint32_t pagani_adsp_channel_generation(PaganiAdspChannel *ch)
+{
+    if (!ch) return 0;
+    PaganiAdspCore *c = ch->core;
+    c->ops->lock(CTX);
+    const uint32_t generation = ch->up ? ch->generation : 0;
+    c->ops->unlock(CTX);
+    return generation;
+}
+
+int pagani_adsp_send_in_generation(PaganiAdspChannel *ch, uint32_t generation, const void *data, uint32_t length)
+{
+    if (!ch || !data || !length) return PaganiAdspArgument;
+    PaganiAdspCore *c = ch->core;
+    c->ops->lock(CTX);
+    int rc = PaganiAdspDown;
+    if (ch->up && generation && ch->generation == generation) {
+        ch->discard_on_close = 1;
+        rc = pagani_adsp_core_enqueue_locked(c, ch, data, length);
+    }
     c->ops->unlock(CTX);
     if (rc == PaganiAdspOk && c->ops->wake) c->ops->wake(CTX);
     return rc;

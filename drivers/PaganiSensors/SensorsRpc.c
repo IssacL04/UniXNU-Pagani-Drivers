@@ -141,14 +141,25 @@ void ssr_core_channel(SsrCore *c, int up)
 
 void ssr_core_receive(SsrCore *c, const uint8_t *data, uint32_t length)
 {
-    if (length < 12) return;
-    uint64_t ctx = 0;
-    uint32_t value = 0;
-    for (unsigned i = 0; i < 8; ++i) ctx |= (uint64_t)data[i] << (8 * i);
-    for (unsigned i = 0; i < 4; ++i) value |= (uint32_t)data[8 + i] << (8 * i);
-    __atomic_store_n(&c->response_value, (int32_t)value, __ATOMIC_RELEASE);
-    __atomic_store_n(&c->response_ctx, ctx, __ATOMIC_RELEASE);
-    __atomic_fetch_add(&c->responses, 1u, __ATOMIC_RELEASE);
+    /* PKX110 kernel fastrpc_handle_rpc_response, OnePlusOSS a14e294a.
+     * Packed and padded v1 replies coexist with the 24-byte v2 header.
+     * Signals, status notifications and wake hints cannot finish an invoke. */
+    if (!data || (length != 12 && length != 16 && length < 24)) return;
+    const uint64_t ctx = get64(data) & ~UINT64_C(15);
+    if (!ctx || ctx != __atomic_load_n(&c->active_ctx, __ATOMIC_ACQUIRE)) return;
+    uint32_t flags = 0;
+    if (length >= 24) {
+        if (get32(data + 20) != 2) return;
+        flags = get32(data + 12);
+    }
+    const int32_t value = (int32_t)get32(data + 8);
+    if (flags == 1 && ctx != __atomic_load_n(&c->early_ctx, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&c->early_value, value, __ATOMIC_RELAXED);
+        __atomic_store_n(&c->early_ctx, ctx, __ATOMIC_RELEASE);
+    } else if ((flags == 0 || flags == 3) && ctx != __atomic_load_n(&c->response_ctx, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&c->response_value, value, __ATOMIC_RELAXED);
+        __atomic_store_n(&c->response_ctx, ctx, __ATOMIC_RELEASE);
+    }
 }
 
 /* ---- one invoke ---- */
@@ -159,7 +170,7 @@ static void metadata(SsrCore *c, const Arg *args, uint32_t n)
 {
     uint8_t *a = c->cfg.arena + kMeta;
     const uint32_t list = n * 16, pages = list + n * 8;
-    clear(a, pages + n * 16 + kFdBytes + kCrcBytes);
+    clear(a, pages + n * 16 + kFdBytes + kCrcBytes + sizeof(uint32_t));
     for (uint32_t i = 0; i < n; ++i) {
         put32(a + list + i * 8 + 4, i);
         if (!args[i].length) continue;
@@ -178,42 +189,61 @@ static int invoke(SsrCore *c, int kernel, uint32_t handle, uint32_t sc, const Ar
 {
     const uint32_t n = ((sc >> 16) & 0xff) + ((sc >> 8) & 0xff);
     uint8_t message[SSR_MESSAGE];
-    c->next_id = c->next_id >= 255 ? 1 : c->next_id + 1;
-    const uint64_t ctx = (uint64_t)c->next_id << 8 | SSR_PD_SENSORS;
+    /* One serial invocation uses IDR slot 1. The job number identifies each use of that slot. */
+    const uint64_t ctx = (++c->next_job << 16) | (1u << 6);
     if (n) metadata(c, args, n);
     put32(message, kernel ? 0 : c->cfg.process);
     put32(message + 4, c->cfg.process);
-    put64(message + 8, ctx);
+    put64(message + 8, ctx | SSR_PD_SENSORS);
     put32(message + 16, handle);
     put32(message + 20, sc);
     put64(message + 24, n ? bus(c, c->cfg.arena_pa + kMeta) : 0);
     put64(message + 32, n ? kPage : 0);
-    uint32_t seen = __atomic_load_n(&c->responses, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&c->active_ctx, ctx, __ATOMIC_RELEASE);
     if (c->ops->publish) c->ops->publish(CTX);
-    if (c->ops->send(CTX, message, sizeof message)) return InvokeRefused;
+    int result = InvokeRefused;
+    if (c->ops->send(CTX, message, sizeof message)) goto done;
     const uint64_t since = now(c);
     for (;;) {
-        const uint32_t responses = __atomic_load_n(&c->responses, __ATOMIC_ACQUIRE);
-        if (responses != seen) {
-            seen = responses;
-            if (__atomic_load_n(&c->response_ctx, __ATOMIC_ACQUIRE) == ctx) {
-                *value = __atomic_load_n(&c->response_value, __ATOMIC_ACQUIRE);
-                return InvokeOk;
-            }
-            c->stray++;
-            continue;
+        if (__atomic_load_n(&c->link_changes, __ATOMIC_ACQUIRE) != c->seen_changes) {
+            result = InvokeLink;
+            break;
         }
-        if (__atomic_load_n(&c->link_changes, __ATOMIC_ACQUIRE) != c->seen_changes) return InvokeLink;
+        if (__atomic_load_n(&c->response_ctx, __ATOMIC_ACQUIRE) == ctx) {
+            *value = __atomic_load_n(&c->response_value, __ATOMIC_RELAXED);
+            result = InvokeOk;
+            break;
+        }
+        if (n && __atomic_load_n(&c->early_ctx, __ATOMIC_ACQUIRE) == ctx) {
+            /* The DSP writes this word after finishing its output buffers. */
+            uint32_t *poll = (uint32_t *)(c->cfg.arena + kMeta + n * 40 + kFdBytes + kCrcBytes);
+            uint32_t mark = __atomic_load_n(poll, __ATOMIC_ACQUIRE);
+            if (mark == 0xabbccdde || mark == 0xdecaf) {
+                *value = mark == 0xdecaf ? 0 : __atomic_load_n(&c->early_value, __ATOMIC_RELAXED);
+                result = InvokeOk;
+                break;
+            }
+        }
         uint32_t ms = 1000;
         const uint64_t waited = now(c) - since;
         if (timeout_ms) {
-            if (waited >= timeout_ms) return InvokeTimeout;
+            if (waited >= timeout_ms) {
+                if (!c->keep_dma_until_completion) { result = InvokeTimeout; break; }
+                /* The DSP still owns the submitted buffers. A late completion
+                 * or a channel reset releases them for the next invocation. */
+                if (c->ops->trace) c->ops->trace(CTX, "[sensors] rpc awaiting outstanding DSP completion or channel close");
+                timeout_ms = 0;
+                continue;
+            }
             if (timeout_ms - waited < ms) ms = (uint32_t)(timeout_ms - waited);
         } else if (c->summary_due && waited >= kSummaryMs) {
             summary(c);
         }
         c->ops->wait(CTX, ms);
     }
+done:
+    __atomic_store_n(&c->active_ctx, 0, __ATOMIC_RELEASE);
+    return result;
 }
 
 /* ---- the pack ---- */

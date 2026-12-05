@@ -38,7 +38,7 @@ WARNINGS = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-de
             '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier', '-Wno-sign-conversion',
             '-Wno-shorten-64-to-32']
 REQUIRED = ['_pagani_adsp_start', '_pagani_adsp_channel', '_pagani_adsp_channel_config', '_pagani_adsp_send',
-            '_pagani_adsp_channel_up', '_pagani_adsp_status', '_pagani_adsp_qrtr_open', '_pagani_adsp_qrtr_port_number',
+            '_pagani_adsp_channel_generation', '_pagani_adsp_send_in_generation', '_pagani_adsp_channel_up', '_pagani_adsp_status', '_pagani_adsp_qrtr_open', '_pagani_adsp_qrtr_port_number',
             '_pagani_adsp_qrtr_server', '_pagani_adsp_qrtr_lookup', '_pagani_adsp_qrtr_send', '_pagani_adsp_qrtr_close',
             '_pagani_adsp_qrtr_group_open', '_pagani_adsp_qrtr_group_poll', '_pagani_adsp_qrtr_group_send',
             '_pagani_adsp_qrtr_group_close']
