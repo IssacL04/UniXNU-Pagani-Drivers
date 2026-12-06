@@ -27,6 +27,7 @@
 #include <libkern/version.h>
 #if VERSION_MAJOR >= 24
 #include <IOKit/IONVRAM.h>
+#include <kern/debug.h>
 #endif
 #include <pexpert/pexpert.h>
 
@@ -40,6 +41,43 @@
 #endif
 #if defined(XNU_PAGANI_TORCH) && XNU_PAGANI_TORCH
 #include "PaganiTorch.h"
+#endif
+
+#if VERSION_MAJOR >= 24
+extern "C" kern_return_t OSKextLoadKextWithIdentifier (const char *);
+extern "C" {
+volatile uint32_t pagani_pmgr_published = 0;
+void pagani_pmgr_start (void);
+}
+
+extern "C" void pagani_pmgr_start (void)
+{
+  kern_return_t status = OSKextLoadKextWithIdentifier ("com.apple.driver.ApplePMGR");
+  if (status != KERN_SUCCESS) {
+    panic ("PaganiPMGR: module load failed: %d", status);
+  }
+  OSObject *object = OSMetaClass::allocClassWithName ("ApplePMGRNub");
+  IOService *nub = OSDynamicCast (IOService, object);
+  IOService *platform = IOService::getPlatform ();
+  if (nub == nullptr || platform == nullptr || nub->getMetaClass ()->getClassSize () < 0x90) {
+    panic ("PaganiPMGR: original nub allocation failed");
+  }
+  // 22H384 ApplePMGRNub defines absent-provider AON reads as UINT32_MAX and
+  // writes as no-ops when the private provider pointer at +0x88 stays NULL.
+  uintptr_t provider = 0;
+  memcpy (&provider, reinterpret_cast<const char *> (nub) + 0x88, sizeof (provider));
+  if (provider != 0 || !nub->init () || !nub->attach (platform) || !nub->IOService::start (platform)) {
+    panic ("PaganiPMGR: original nub initialization failed");
+  }
+  memcpy (&provider, reinterpret_cast<const char *> (nub) + 0x88, sizeof (provider));
+  if (provider != 0) {
+    panic ("PaganiPMGR: unexpected Apple hardware provider");
+  }
+  nub->setName ("pagani-platform-power");
+  nub->registerService (kIOServiceSynchronous);
+  pagani_pmgr_published = 1;
+  IOLog ("PaganiPMGR: original ApplePMGRNub published; Apple AON provider absent\n");
+}
 #endif
 
 // Observation counters describe actual published nubs, not started drivers.
