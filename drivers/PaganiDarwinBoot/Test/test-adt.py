@@ -50,11 +50,13 @@ static uint64_t U64(const void *p) { uint64_t n; memcpy(&n,p,8); return n; }
         # UEFI ScanMem8 has (buffer, length, value), unlike memchr.
         code = code.replace('#define ScanMem8 memchr', '#define ScanMem8(p,n,v) memchr(p,v,n)')
         code += body + r'''
-int parse(const uint8_t *data, size_t size, size_t out[2]) {
-    size_t offset=0, ram=SIZE_MAX, trust=SIZE_MAX, seed=SIZE_MAX;
+int parse(const uint8_t *data, size_t size, size_t out[3]) {
+    size_t offset=0, ram=SIZE_MAX, trust=SIZE_MAX, policy=SIZE_MAX, seed=SIZE_MAX;
     uint64_t window=0; int packed=0;
-    out[0]=out[1]=SIZE_MAX;
-    return AdtNode(data,size,&offset,0,3,&ram,&trust,&window,&packed,out,&seed) && offset==size;
+    out[0]=out[1]=out[2]=SIZE_MAX;
+    int ok = AdtNode(data,size,&offset,0,3,&ram,&trust,&policy,&window,&packed,out,&seed) && offset==size;
+    out[2] = policy;
+    return ok;
 }
 '''
         path = Path(cls.temp.name)
@@ -65,8 +67,12 @@ int parse(const uint8_t *data, size_t size, size_t out[2]) {
         cls.lib.parse.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
 
     def parse(self, data):
-        offsets = (ctypes.c_size_t * 2)()
-        return self.lib.parse(data, len(data), offsets), list(offsets)
+        offsets = (ctypes.c_size_t * 3)()
+        return self.lib.parse(data, len(data), offsets), list(offsets[:2])
+
+    def parse_policy(self, data):
+        offsets = (ctypes.c_size_t * 3)()
+        return self.lib.parse(data, len(data), offsets), offsets[2]
 
     def test_placeholder_offsets(self):
         data = node('device-tree', children=[node('chosen', [
@@ -100,6 +106,16 @@ int parse(const uint8_t *data, size_t size, size_t out[2]) {
             self.assertEqual(self.parse(node('device-tree', children=[node(name, properties)]))[0], 0)
         chosen = node('chosen', [('dram-base', bytes(8)), ('dram-size', bytes(8))])
         self.assertEqual(self.parse(node('device-tree', children=[chosen, chosen]))[0], 0)
+
+    def test_root_policies_slot(self):
+        tree = node('device-tree', children=[node('chosen', children=[
+            node('memory-map', [('RootPolicies', bytes(16)), ('TrustCache', bytes(16))])])])
+        valid, offset = self.parse_policy(tree)
+        self.assertEqual(valid, 1)
+        self.assertEqual(tree[offset:offset + 16], bytes(16))
+        bad = node('device-tree', children=[node('chosen', children=[
+            node('memory-map', [('RootPolicies', bytes(8))])])])
+        self.assertEqual(self.parse_policy(bad)[0], 0)
 
 
 if __name__ == '__main__':
