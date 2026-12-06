@@ -31,6 +31,7 @@ CXX_SOURCES = ['PaganiSmmu.cpp']
 WARNINGS = [
     '-Wall', '-Wextra', '-Werror',
     '-Wno-unused-parameter', '-Wno-c99-designator', '-Wno-reorder-init-list',
+    '-Wno-missing-designated-field-initializers',
     '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier',
     '-Wno-sign-conversion', '-Wno-shorten-64-to-32',
 ]
@@ -146,8 +147,12 @@ def main():
     archive = out / 'libPaganiSmmu.a'
     with tempfile.TemporaryDirectory(dir=out) as temporary:
         candidate = Path(temporary) / archive.name
-        subprocess.run(['xcrun', 'ar', 'rcs', str(candidate), *map(str, objects)], check=True)
-        nm = subprocess.check_output(['xcrun', 'nm', '-m', str(candidate)], text=True)
+        ar_cmd = ['xcrun', 'ar', 'rcs', str(candidate), *map(str, objects)]
+        if shutil.which('llvm-ar') and os.uname().sysname == 'Linux':
+            ar_cmd = ['llvm-ar', 'rcs', '--format=darwin', str(candidate), *map(str, objects)]
+        subprocess.run(ar_cmd, check=True)
+        nm_tool = ['llvm-nm', '-m'] if shutil.which('llvm-nm') else ['xcrun', 'nm', '-m']
+        nm = subprocess.check_output([*nm_tool, str(candidate)], text=True)
         defined = set(re.findall(r'\((?:__\w+,[^)]+|absolute|common)\) (?:weak )?(?:private )?external (?:\[[^\]]*\] )*'
                                  r'(?:automatically hidden )?(\S+)', nm))
         missing = [sym for sym in REQUIRED_SYMBOLS if sym not in defined]

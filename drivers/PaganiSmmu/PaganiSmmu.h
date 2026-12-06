@@ -3,7 +3,7 @@
 #define PAGANI_SMMU_H
 
 #include <IOKit/IOMapper.h>
-#include <IOKit/IOMemoryMap.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOService.h>
 #include "PaganiSmmuCore.h"
