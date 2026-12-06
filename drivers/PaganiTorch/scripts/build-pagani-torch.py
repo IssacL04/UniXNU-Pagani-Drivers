@@ -21,6 +21,7 @@ are only read). Zero warnings: -Wall -Wextra -Werror with the policy of the refe
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import struct
@@ -29,9 +30,10 @@ import tempfile
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1]
-RECORD_DIR = Path('build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837')
-CXX_RECORD = RECORD_DIR / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
-C_RECORD = RECORD_DIR / 'bsd/DEVELOPMENT/bsd_init.o.json'
+KERNEL_CONFIG = os.environ.get('XNU_KERNEL_CONFIG', 'DEVELOPMENT')
+RECORD_DIR = Path(f'build/xnu/ios-obj/{KERNEL_CONFIG}_ARM64_BCM2837')
+CXX_RECORD = RECORD_DIR / f'iokit/{KERNEL_CONFIG}/IOPlatformExpert.cpo.json'
+C_RECORD = RECORD_DIR / f'bsd/{KERNEL_CONFIG}/bsd_init.o.json'
 C_SOURCES = ['TorchSpmi.c', 'TorchCore.c', 'TorchIos.c', 'PaganiTorchSysctl.c']
 CXX_SOURCES = ['PaganiTorch.cpp']
 STAGED = 'PaganiTorchIos.cpp'
