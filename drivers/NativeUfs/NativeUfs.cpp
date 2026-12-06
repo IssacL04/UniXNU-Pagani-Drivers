@@ -22,6 +22,9 @@
 extern "C" {
 extern const struct vr_crypto vr_xnu_crypto;
 extern const uint8_t verified_root_key[];
+#if defined(NATIVE_VERIFIED_POLICY_HANDOFF) && NATIVE_VERIFIED_POLICY_HANDOFF
+extern bool pagani_ufs_load_root_policies (void);
+#endif
 }
 #endif
 #include <libkern/c++/OSNumber.h>
@@ -1390,6 +1393,12 @@ volatile uint32_t native_ufs_integrity_failures = 0;
 
 bool NativeUfsBlock::configureVerification (const RootWindow &window)
 {
+#if defined(NATIVE_VERIFIED_POLICY_HANDOFF) && NATIVE_VERIFIED_POLICY_HANDOFF
+  gRootDiagnostic.stage = "policy handoff";
+  if (!pagani_ufs_load_root_policies ()) {
+    return false;
+  }
+#endif
   gRootDiagnostic.stage = "policy selection";
   gRootDiagnostic.windowBytes = bytes;
   gRootDiagnostic.policyCount = verified_root_policy_count;
@@ -1487,6 +1496,42 @@ extern "C" int native_ufs_block_authenticates (IOService *provider, const char *
     return -1;
   }
   return block->authenticatesVolume (uuid, digest) ? 1 : 0;
+}
+
+extern "C" int native_ufs_root_authorized (dev_t device)
+{
+  OSDictionary *matching = IOService::serviceMatching ("IOMedia");
+  OSDictionary *properties = OSDictionary::withCapacity (2);
+  OSNumber *mjr = OSNumber::withNumber (static_cast<unsigned> (major (static_cast<uint32_t> (device))), 32);
+  OSNumber *mnr = OSNumber::withNumber (static_cast<unsigned> (minor (static_cast<uint32_t> (device))), 32);
+  if (!matching || !properties || !mjr || !mnr) {
+    OSSafeReleaseNULL (mnr); OSSafeReleaseNULL (mjr); OSSafeReleaseNULL (properties); OSSafeReleaseNULL (matching);
+    return 0;
+  }
+  bool ready = properties->setObject (kIOBSDMajorKey, mjr) && properties->setObject (kIOBSDMinorKey, mnr) &&
+               matching->setObject ("IOPropertyMatch", properties);
+  mnr->release (); mjr->release (); properties->release ();
+  OSIterator *iterator = ready ? IOService::getMatchingServices (matching) : nullptr;
+  matching->release ();
+  if (!iterator) return 0;
+  bool authenticated = false;
+  unsigned matches = 0;
+  while (OSObject *object = iterator->getNextObject ()) {
+    IOService *media = OSDynamicCast (IOService, object);
+    if (!media) continue;
+    if (++matches != 1) { authenticated = false; break; }
+    OSString *uuid = OSDynamicCast (OSString, media->getProperty ("UUID"));
+    if (!uuid || uuid->getLength () != 36) continue;
+    for (IOService *provider = media; provider; provider = provider->getProvider ()) {
+      int ufs = native_ufs_block_authenticates (provider, uuid->getCStringNoCopy (), nullptr);
+      if (ufs >= 0) {
+        authenticated = (ufs == 1);
+        break;
+      }
+    }
+  }
+  iterator->release ();
+  return (authenticated && matches == 1) ? 1 : 0;
 }
 #endif
 

@@ -299,7 +299,7 @@ FillRandomSeed (UINT8 *Seed, UINTN Size)
 
 STATIC
 BOOLEAN
-AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN DramOffsets[2], UINTN *SeedOffset)
+AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN DramOffsets[2], UINTN *SeedOffset)
 {
   UINT32 Properties;
   UINT32 Children;
@@ -308,6 +308,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
   UINTN  Path;
   UINTN  Candidate;
   UINTN  TrustCandidate;
+  UINTN  PolicyCandidate;
   UINTN  SeedCandidate;
   UINTN  MemoryCandidate;
   UINTN  DramCandidate[2];
@@ -320,6 +321,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
   NameLength = 0;
   Candidate = MAX_UINTN;
   TrustCandidate = MAX_UINTN;
+  PolicyCandidate = MAX_UINTN;
   SeedCandidate = MAX_UINTN;
   MemoryCandidate = MAX_UINTN;
   DramCandidate[0] = DramCandidate[1] = MAX_UINTN;
@@ -353,6 +355,10 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
       if ((TrustCandidate != MAX_UINTN) || (Length != 16)) { return FALSE; }
       TrustCandidate = *Offset;
     }
+    if (AsciiStrCmp (Key, "RootPolicies") == 0) {
+      if ((PolicyCandidate != MAX_UINTN) || (Length != 16)) { return FALSE; }
+      PolicyCandidate = *Offset;
+    }
     if ((AsciiStrCmp (Key, "random-seed") == 0) || (AsciiStrCmp (Key, "darwinboot-random-seed") == 0)) {
       if (SeedCandidate != MAX_UINTN) { return FALSE; }
       SeedCandidate = *Offset;
@@ -384,6 +390,10 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
     if (*TrustCacheOffset != MAX_UINTN) { return FALSE; }
     *TrustCacheOffset = TrustCandidate;
   }
+  if ((Path == 2) && (PolicyCandidate != MAX_UINTN)) {
+    if (*PolicyOffset != MAX_UINTN) { return FALSE; }
+    *PolicyOffset = PolicyCandidate;
+  }
   if ((Path == 1) && (SeedCandidate != MAX_UINTN)) {
     if (*SeedOffset != MAX_UINTN) { return FALSE; }
     *SeedOffset = SeedCandidate;
@@ -401,7 +411,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
   }
   if (Children > (Size - *Offset) / 8) { return FALSE; }
   for (Index = 0; Index < Children; Index++) {
-    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, WindowSize, KeepPacked, DramOffsets, SeedOffset)) { return FALSE; }
+    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, PolicyOffset, WindowSize, KeepPacked, DramOffsets, SeedOffset)) { return FALSE; }
   }
   return TRUE;
 }
@@ -626,9 +636,11 @@ Boot (
   VOID                            *Image;
   VOID                            *Tree;
   VOID                            *TrustCaches;
+  VOID                            *Policies;
   UINTN                           ImageSize;
   UINTN                           TreeSize;
   UINTN                           TrustCacheSize;
+  UINTN                           PolicySize;
   CHAR16                          *TreePath;
   UINTN                           Length;
   UINTN                           Index;
@@ -650,8 +662,10 @@ Boot (
   BOOLEAN                         RamdiskPacked;
   BOOLEAN                         KeepPacked;
   UINTN                           TrustCacheOffset;
+  UINTN                           PolicyOffset;
   UINT64                          TrustCacheAddress;
   UINT64                          TrustCacheWindowOffset;
+  UINT64                          PolicyAddress;
   DARWIN_BOOT_ARGS                *Args;
   EFI_MEMORY_DESCRIPTOR           *Map;
   UINTN                           Capacity;
@@ -684,6 +698,8 @@ Boot (
   Image = NULL;
   Tree = NULL;
   TrustCaches = NULL;
+  Policies = NULL;
+  PolicySize = 0;
   TreePath = NULL;
   Map = NULL;
   Address = 0;
@@ -707,9 +723,10 @@ Boot (
   RamdiskOffset = MAX_UINTN;
   DramOffsets[0] = DramOffsets[1] = MAX_UINTN;
   TrustCacheOffset = MAX_UINTN;
+  PolicyOffset = MAX_UINTN;
   WindowSize = 0;
   KeepPacked = FALSE;
-  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &WindowSize, &KeepPacked, DramOffsets, &SeedOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &PolicyOffset, &WindowSize, &KeepPacked, DramOffsets, &SeedOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
   if ((DramOffsets[0] == MAX_UINTN) != (DramOffsets[1] == MAX_UINTN)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
   if ((DramOffsets[0] != MAX_UINTN) && ((U64 ((UINT8 *)Tree + DramOffsets[0]) == 0) != (U64 ((UINT8 *)Tree + DramOffsets[1]) == 0))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
@@ -736,6 +753,23 @@ Boot (
     Status = EFI_COMPROMISED_DATA;
     goto Fail;
   }
+  CopyMem (TreePath, Request->KernelPath, Length);
+  StrCatS (TreePath, Length / sizeof (CHAR16) + 11, L".vroot");
+  Status = ReadFile (Root, TreePath, SIZE_128MB, &Policies, &PolicySize);
+  if (EFI_ERROR (Status) && (Status != EFI_NOT_FOUND)) { goto Fail; }
+  if (Policies != NULL) {
+    if ((PolicyOffset == MAX_UINTN) || (U64 ((UINT8 *)Tree + PolicyOffset) != 0) ||
+        (U64 ((UINT8 *)Tree + PolicyOffset + 8) != 0) || (PolicySize < 32) ||
+        (CompareMem (Policies, "VROOTB01", 8) != 0) || (U64 ((UINT8 *)Policies + 8) != 1) ||
+        (U64 ((UINT8 *)Policies + 16) == 0) || (U64 ((UINT8 *)Policies + 16) > 16) ||
+        (U64 ((UINT8 *)Policies + 24) != PolicySize)) {
+      Status = EFI_COMPROMISED_DATA;
+      goto Fail;
+    }
+  } else if (PolicyOffset != MAX_UINTN) {
+    Status = EFI_COMPROMISED_DATA;
+    goto Fail;
+  }
   Status = ReserveStaticTrustCache (&Kernel, U32 ((UINT8 *)Image + 8), TrustCacheSize, &TrustCacheWindowOffset);
   if (EFI_ERROR (Status)) { goto Fail; }
   if (Kernel.End - Kernel.Base > WindowSize - BLOCK_SIZE) { Status = EFI_BAD_BUFFER_SIZE; goto Fail; }
@@ -749,11 +783,12 @@ Boot (
   RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
   TrustCacheAddress = RamdiskAddress + RamdiskBytes;
   if (TrustCacheWindowOffset == MAX_UINT64) {
-    Used = ALIGN_VALUE (TrustCacheAddress + TrustCacheSize, SIZE_16KB) - Address;
+    PolicyAddress = ALIGN_VALUE (TrustCacheAddress + TrustCacheSize, SIZE_16KB);
   } else {
-    Used = ALIGN_VALUE (RamdiskAddress + RamdiskBytes, SIZE_16KB) - Address;
+    PolicyAddress = ALIGN_VALUE (RamdiskAddress + RamdiskBytes, SIZE_16KB);
     TrustCacheAddress = Address + TrustCacheWindowOffset;
   }
+  Used = ALIGN_VALUE (PolicyAddress + PolicySize, SIZE_16KB) - Address;
   if (Used > WindowSize - BLOCK_SIZE) { Status = EFI_BAD_BUFFER_SIZE; goto Fail; }
   ZeroMem ((VOID *)(UINTN)Address, (UINTN)Used);
   for (Index = 0; Index < Kernel.Count; Index++) {
@@ -796,6 +831,12 @@ Boot (
     WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + TrustCacheOffset), TrustCacheAddress);
     WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + TrustCacheOffset + 8), TrustCacheSize);
     FreePool (TrustCaches); TrustCaches = NULL;
+  }
+  if (Policies != NULL) {
+    CopyMem ((VOID *)(UINTN)PolicyAddress, Policies, PolicySize);
+    WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + PolicyOffset), PolicyAddress);
+    WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + PolicyOffset + 8), PolicySize);
+    FreePool (Policies); Policies = NULL;
   }
   FreePool (Image); Image = NULL;
   FreePool (Tree); Tree = NULL;
@@ -852,6 +893,7 @@ Fail:
   if (Image != NULL) { FreePool (Image); }
   if (Tree != NULL) { FreePool (Tree); }
   if (TrustCaches != NULL) { FreePool (TrustCaches); }
+  if (Policies != NULL) { FreePool (Policies); }
   if (TreePath != NULL) { FreePool (TreePath); }
   if (Map != NULL) { FreePool (Map); }
   if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (WindowSize)); }
