@@ -44,12 +44,34 @@ int pgh_spmi_discover(PghSpmi *s, const PghSpmiIo *io, unsigned ee, const uint16
     return 0;
 }
 
-/* One observer read transaction: command, bounded wait, data. */
+#ifndef SM8750_SPMI_OBS_OWNER_DEFINED
+#define SM8750_SPMI_OBS_OWNER_DEFINED 1
+__attribute__((weak)) volatile uint32_t sm8750_spmi_obs_owner;
+#endif
+
+/* One observer read transaction: serialized across drivers on EE 0, command, bounded wait, data. */
 static int obs_transaction(PghSpmi *s, unsigned periph, uint8_t reg, unsigned len, uint32_t *data)
 {
     const PghSpmiIo *io = s->io;
     const PghPeriph *p = &s->p[periph];
     const uint32_t ch = (uint32_t)p->apid * PGH_ARB_OBS_STRIDE;
+    const uint32_t tag = 0x48415054u;
+    int locked = 0;
+    for (unsigned step = 0; step < 5000u; ++step) {
+        uint32_t expected = 0;
+        if (__atomic_compare_exchange_n(&sm8750_spmi_obs_owner, &expected, tag, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            locked = 1;
+            break;
+        }
+        io->delay_us(io->ctx, 10);
+    }
+    if (!locked) {
+        s->timeouts++;
+        s->last_periph = (uint8_t)periph;
+        s->last_reg = reg;
+        return s->last_rc = E_TIMEDOUT;
+    }
+    int rc = E_TIMEDOUT;
     io->obs_write(io->ctx, ch + PGH_ARB_CMD, PGH_ARB_OP_EXT_READL << 27 | (uint32_t)reg << 4 | (len - 1));
     s->reads++;
     for (unsigned n = 0; n < PGH_ARB_POLLS; ++n) {
@@ -59,18 +81,25 @@ static int obs_transaction(PghSpmi *s, unsigned periph, uint8_t reg, unsigned le
             s->last_status = status;
             s->last_periph = (uint8_t)periph;
             s->last_reg = reg;
-            return s->last_rc = E_IO;
+            rc = s->last_rc = E_IO;
+            break;
         }
         if (status & 1u) {
             *data = io->obs_read(io->ctx, ch + PGH_ARB_RDATA0);
-            return 0;
+            rc = 0;
+            break;
         }
         io->delay_us(io->ctx, 1);
     }
-    s->timeouts++;
-    s->last_periph = (uint8_t)periph;
-    s->last_reg = reg;
-    return s->last_rc = E_TIMEDOUT;
+    if (rc == E_TIMEDOUT) {
+        s->timeouts++;
+        s->last_periph = (uint8_t)periph;
+        s->last_reg = reg;
+        s->last_rc = E_TIMEDOUT;
+    }
+    uint32_t expected = tag;
+    __atomic_compare_exchange_n(&sm8750_spmi_obs_owner, &expected, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    return rc;
 }
 
 /* The transaction that failed was dropped by the arbiter and may go again: counted, after the pause. */

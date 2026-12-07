@@ -93,22 +93,48 @@ static inline int prtc_find(const PrtcIo *io, uint32_t ppid)
     return found;
 }
 
-/* One register of the channel, through the observer: the read command (opcode 1, one byte), then status bit 0 done, bits 3:1 errors. */
+#ifndef SM8750_SPMI_OBS_OWNER_DEFINED
+#define SM8750_SPMI_OBS_OWNER_DEFINED 1
+#ifdef __cplusplus
+extern "C" {
+#endif
+__attribute__((weak)) volatile uint32_t sm8750_spmi_obs_owner;
+#ifdef __cplusplus
+}
+#endif
+#endif
+
+/* One register of the channel, through the observer: serialized across drivers on EE 0, read command (opcode 1, one byte), status bit 0 done, bits 3:1 errors. */
 static inline int prtc_read8(const PrtcIo *io, int apid, uint8_t reg, uint8_t *value)
 {
     if (apid < 0 || (uint32_t)apid * 0x20u + 0x1cu > PRTC_OBS_BYTES) return PRTC_ENODEV;
+    const uint32_t tag = 0x50525443u;
+    int locked = 0;
+    for (unsigned step = 0; step < 5000u; ++step) {
+        uint32_t expected = 0;
+        if (__atomic_compare_exchange_n(&sm8750_spmi_obs_owner, &expected, tag, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            locked = 1;
+            break;
+        }
+        io->delay_us(io->ctx, 10);
+    }
+    if (!locked) return PRTC_ETIMEDOUT;
     const uint32_t channel = (uint32_t)apid * 0x20u;
+    int rc = PRTC_ETIMEDOUT;
     io->obs_write(io->ctx, channel, 1u << 27 | (uint32_t)reg << 4);
     for (unsigned n = 0; n < PRTC_POLLS; ++n) {
         const uint32_t status = io->obs_read(io->ctx, channel + 8u);
-        if (status & 0xeu) return PRTC_EIO;
+        if (status & 0xeu) { rc = PRTC_EIO; break; }
         if (status & 1u) {
             *value = (uint8_t)io->obs_read(io->ctx, channel + 0x18u);
-            return PRTC_OK;
+            rc = PRTC_OK;
+            break;
         }
         io->delay_us(io->ctx, 1);
     }
-    return PRTC_ETIMEDOUT;
+    uint32_t expected = tag;
+    __atomic_compare_exchange_n(&sm8750_spmi_obs_owner, &expected, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    return rc;
 }
 
 static inline uint32_t prtc_decode(const uint8_t rdata[4])

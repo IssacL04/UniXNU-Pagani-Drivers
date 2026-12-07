@@ -311,22 +311,43 @@ void unmapOne(Window &w)
 }
 uint32_t spmiCore(void *ctx, uint32_t at) {return *reinterpret_cast<volatile uint32_t *>(static_cast<Spmi *>(ctx)->core.va + at);}
 uint32_t spmiCnfg(void *ctx, uint32_t at) {return *reinterpret_cast<volatile uint32_t *>(static_cast<Spmi *>(ctx)->cnfg.va + at);}
-// The apps (EE 0) observer channel of an APID: a read command, then its status (bit 0 done, bits 3:1 errors) and the data byte.
+#ifndef SM8750_SPMI_OBS_OWNER_DEFINED
+#define SM8750_SPMI_OBS_OWNER_DEFINED 1
+extern "C" {
+__attribute__((weak)) volatile uint32_t sm8750_spmi_obs_owner;
+}
+#endif
+// The apps (EE 0) observer channel of an APID: serialized across drivers, read command, status (bit 0 done, bits 3:1 errors), data byte.
 int spmiRead8(void *ctx, int apid, uint8_t offset, uint8_t *value)
 {
+    const uint32_t tag = 0x42415454u;
+    bool locked = false;
+    for (unsigned step = 0; step < 5000u; ++step) {
+        uint32_t expected = 0;
+        if (__atomic_compare_exchange_n(&sm8750_spmi_obs_owner, &expected, tag, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            locked = true;
+            break;
+        }
+        IODelay(10);
+    }
+    if (!locked) return -110;
     volatile uint8_t *ch = static_cast<Spmi *>(ctx)->obs.va + static_cast<uint32_t>(apid) * 0x20u;
+    int rc = -110;
     *reinterpret_cast<volatile uint32_t *>(ch) = 1u << 27 | static_cast<uint32_t>(offset) << 4;
     __asm__ volatile("dsb sy" ::: "memory");
     for (unsigned n = 0; n < 1000; ++n) {
         const uint32_t status = *reinterpret_cast<volatile uint32_t *>(ch + 8);
-        if (status & 0xeu) return -5;
+        if (status & 0xeu) { rc = -5; break; }
         if (status & 1u) {
             *value = static_cast<uint8_t>(*reinterpret_cast<volatile uint32_t *>(ch + 0x18));
-            return 0;
+            rc = 0;
+            break;
         }
         IODelay(1);
     }
-    return -110;
+    uint32_t expected = tag;
+    __atomic_compare_exchange_n(&sm8750_spmi_obs_owner, &expected, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    return rc;
 }
 void pmicSurvey()
 {

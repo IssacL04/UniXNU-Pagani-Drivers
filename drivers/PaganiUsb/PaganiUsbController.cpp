@@ -108,24 +108,47 @@ static int spmiFindApid(const MmioRegion &spmi, const MmioRegion &owners, uint16
     return found;
 }
 
+#ifndef SM8750_SPMI_OBS_OWNER_DEFINED
+#define SM8750_SPMI_OBS_OWNER_DEFINED 1
+extern "C" {
+__attribute__((weak)) volatile uint32_t sm8750_spmi_obs_owner;
+}
+#endif
+
 static bool spmiObserverRead(const MmioRegion &observer, int apid, uint8_t reg, uint8_t &out) {
     if (apid < 0 || !observer.va) {
         return false;
     }
+    const uint32_t tag = 0x55534243u;
+    bool locked = false;
+    for (unsigned step = 0; step < 5000u; ++step) {
+        uint32_t expected = 0;
+        if (__atomic_compare_exchange_n(&sm8750_spmi_obs_owner, &expected, tag, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            locked = true;
+            break;
+        }
+        IODelay(10u);
+    }
+    if (!locked) {
+        return false;
+    }
     const uint32_t offset = static_cast<uint32_t>(apid) * 0x20u;
+    bool ok = false;
     observer.write(offset, (1u << 27) | (static_cast<uint32_t>(reg) << 4));
     for (unsigned n = 0; n < 100u; ++n) {
         const uint32_t status = observer.read(offset + 8u);
         if (status) {
-            if (status != 1u) {
-                return false;
+            if (status == 1u) {
+                out = static_cast<uint8_t>(observer.read(offset + 0x18u));
+                ok = true;
             }
-            out = static_cast<uint8_t>(observer.read(offset + 0x18u));
-            return true;
+            break;
         }
         IODelay(10u);
     }
-    return false;
+    uint32_t expected = tag;
+    __atomic_compare_exchange_n(&sm8750_spmi_obs_owner, &expected, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    return ok;
 }
 
 static bool spmiChannelWrite(const MmioRegion &channel, uint8_t reg, uint8_t value) {
@@ -411,6 +434,21 @@ class PaganiUsbController : public IOUSBDeviceController {
         }
         pagani_usb_darwin24_stage = 6u;
         mapper = IOMapper::copyMapperForDevice(provider);
+        if (!mapper && provider && provider->getName()) {
+            if (OSDictionary *match = IOService::serviceMatching("PaganiSmmuMapper")) {
+                if (OSString *pname = OSString::withCString(provider->getName())) {
+                    match->setObject("pagani-smmu-provider", pname);
+                    pname->release();
+                    if (IOService *svc = IOService::waitForMatchingService(match, 15ULL * kSecondScale)) {
+                        mapper = OSDynamicCast(IOMapper, svc);
+                        if (!mapper) {
+                            svc->release();
+                        }
+                    }
+                }
+                match->release();
+            }
+        }
         if (!mapper) {
             IOLog("PaganiUsbController: PaganiSmmuMapper absent on usb-device\n");
             return false;
@@ -418,12 +456,14 @@ class PaganiUsbController : public IOUSBDeviceController {
         arenaMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, kArenaBytes, 0xfffffffffull);
         if (!arenaMem || arenaMem->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+            IOLog("PaganiUsbController: arenaMem alloc/prepare failed\n");
             return false;
         }
         arenaDma = IODMACommand::withSpecification(
             IODMACommand::OutputHost64, 36, 0, IODMACommand::kMapped, kArenaBytes, 1, mapper);
         if (!arenaDma || arenaDma->setMemoryDescriptor(arenaMem, false) != kIOReturnSuccess ||
             arenaDma->prepare(0, kArenaBytes) != kIOReturnSuccess) {
+            IOLog("PaganiUsbController: arenaDma prepare failed\n");
             return false;
         }
         IODMACommand::Segment64 seg = {};
@@ -483,9 +523,10 @@ class PaganiUsbController : public IOUSBDeviceController {
         uint8_t raw = 0u;
         int sample = -1;
         if (spmiObserverRead(self->spmiObserver, self->cableApid, 0x10u, raw)) {
-            sample = (raw & 1u) ? 1 : 0;
+            sample = ((raw & 0x14u) == 0x10u) ? 1 : 0;
         }
         if (self->cableState.update(sample)) {
+            IOLog("PaganiUsbController: cable=%d (rt=0x%02x)\n", self->cableState.connected, raw);
             const paganiusb::Io io = {self, hwRead, hwWrite, usbDelayUs};
             paganiusb::vbus(io, self->cableState.connected == 1);
             if (self->cableState.connected == 1) {
@@ -613,6 +654,8 @@ public:
         if (!on) {
             paganiusb::vbus(io, false);
         }
+        IOLog("PaganiUsbController: goOnBus(%u) rc=%d dsts=0x%08x\n",
+              on ? 1u : 0u, rc, dwcRead32(this, PAGANI_DWC3_DSTS));
         return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
     }
 
