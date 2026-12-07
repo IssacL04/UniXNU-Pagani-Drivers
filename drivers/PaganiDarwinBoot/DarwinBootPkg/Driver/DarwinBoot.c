@@ -855,22 +855,19 @@ Boot (
   // draws far larger than the text console, and the form feed clears the
   // screen first. This is what stays visible if the kernel never draws.
   //
-  DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
-  DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address));
-  DEBUG ((DEBUG_ERROR, "entry    pa 0x%lx\n", Address + Kernel.Entry - Kernel.Base));
-  DEBUG ((DEBUG_ERROR, "args     pa 0x%lx  window 0x%lx bytes\n", ArgsAddress, (UINT64)WindowSize));
-  DEBUG ((DEBUG_ERROR, "video    base 0x%lx  %lux%lu  row %lu bytes  %lu bpp\n", Video[0], Video[3], Video[4], Video[2], Video[5]));
-  DEBUG ((DEBUG_ERROR, "entry words %08x %08x %08x %08x\n",
+  DEBUG ((DEBUG_ERROR, "\f\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nDARWINBOOT: hand-off\n"));
+  DEBUG ((DEBUG_ERROR, "kernel va 0x%lx pa 0x%lx entry 0x%lx\n", Kernel.Base, Address, Address + Kernel.Entry - Kernel.Base));
+  DEBUG ((DEBUG_ERROR, "args pa 0x%lx win 0x%lx fb 0x%lx %lux%lu r%lu\n", ArgsAddress, (UINT64)WindowSize, Video[0], Video[3], Video[4], Video[2]));
+  DEBUG ((DEBUG_ERROR, "words %08x %08x %08x %08x\n",
           ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base)),
           ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base + 4)),
           ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base + 8)),
           ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base + 12))));
-  DEBUG ((DEBUG_ERROR, "CurrentEL %lu  SCTLR_EL1 0x%lx  TCR_EL1 0x%lx\n", DarwinCurrentEl () >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1)));
-  DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB granule %a)\n", READ_SYSREG (id_aa64mmfr0_el1),
-          READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
-  DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
-  DEBUG ((DEBUG_ERROR, "CNTFRQ_EL0 %lu Hz  MPIDR_EL1 0x%lx\n", READ_SYSREG (cntfrq_el0), READ_SYSREG (mpidr_el1)));
-  DEBUG ((DEBUG_ERROR, "\nExiting boot services. Green marks the loader trampoline.\nXNU prints its own S1 entry checkpoint.\n"));
+  DEBUG ((DEBUG_ERROR, "EL%lu SCTLR 0x%lx TCR 0x%lx\n", DarwinCurrentEl () >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1)));
+  DEBUG ((DEBUG_ERROR, "MMFR0 0x%lx MMFR1 0x%lx\n", READ_SYSREG (id_aa64mmfr0_el1), READ_SYSREG (id_aa64mmfr1_el1)));
+  DEBUG ((DEBUG_ERROR, "ISAR0 0x%lx ISAR1 0x%lx\n", READ_SYSREG (id_aa64isar0_el1), READ_SYSREG (id_aa64isar1_el1)));
+  DEBUG ((DEBUG_ERROR, "ISAR2 0x%lx PFR0  0x%lx\n", READ_SYSREG (s3_0_c0_c6_2), READ_SYSREG (id_aa64pfr0_el1)));
+  DEBUG ((DEBUG_ERROR, "CNTFRQ %lu MPIDR 0x%lx\n", READ_SYSREG (cntfrq_el0), READ_SYSREG (mpidr_el1)));
   for (Attempt = 0; Attempt < 3; Attempt++) {
     MapSize = Capacity;
     Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
