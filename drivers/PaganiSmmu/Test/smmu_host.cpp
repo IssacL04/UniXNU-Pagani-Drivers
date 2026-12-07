@@ -74,6 +74,7 @@ struct Mmu500Model {
     unsigned tlbiasid_count = 0;
     unsigned tlbsync_count = 0;
     bool inject_tlb_timeout = false;
+    bool bank_raz_wi[kNumBanks]{};
 
     Mmu500Model() {
         // S1TS (1<<30), SMS (1<<27), NUMSIDB=15 (15<<9), EXIDS (1<<8), NUMSMRG=128
@@ -95,11 +96,14 @@ struct Mmu500Model {
 
     int routeStream(uint16_t sid) const {
         int matched = -1;
+        const bool exids = ((id0 >> 8) & 1u) != 0;
+        const uint16_t sidMask = exids ? 0xffffu : 0x7fffu;
         for (unsigned s = 0; s < kNumSmrs; ++s) {
-            if ((s2cr[s] & (1u << 10)) == 0) continue; // EXIDVALID
-            uint16_t id = static_cast<uint16_t>(smr[s] & 0xffffu);
-            uint16_t mask = static_cast<uint16_t>((smr[s] >> 16) & 0xffffu);
-            if (((sid ^ id) & ~mask) == 0) {
+            const bool valid = exids ? ((s2cr[s] & (1u << 10)) != 0) : ((smr[s] & (1u << 31)) != 0);
+            if (!valid) continue;
+            uint16_t id = static_cast<uint16_t>(smr[s] & sidMask);
+            uint16_t mask = static_cast<uint16_t>((smr[s] >> 16) & sidMask);
+            if (((sid ^ id) & ~mask & sidMask) == 0) {
                 assert(matched == -1 && "hardware stream match conflict!");
                 unsigned type = (s2cr[s] >> 16) & 3u;
                 matched = (type == 0) ? static_cast<int>(s2cr[s] & 0xffu) : -2;
@@ -218,16 +222,21 @@ struct Mmu500Model {
             m->s2cr[(off - 0xc00) / 4] = val; return 0;
         }
         if (off >= kPageSize && off < kPageSize + 4 * kNumBanks) {
-            m->cbar[(off - kPageSize) / 4] = val; return 0;
+            unsigned b = static_cast<unsigned>((off - kPageSize) / 4);
+            if (!m->bank_raz_wi[b]) m->cbar[b] = val;
+            return 0;
         }
         if (off >= kPageSize + 0x800 && off < kPageSize + 0x800 + 4 * kNumBanks) {
-            m->cba2r[(off - kPageSize - 0x800) / 4] = val; return 0;
+            unsigned b = static_cast<unsigned>((off - kPageSize - 0x800) / 4);
+            if (!m->bank_raz_wi[b]) m->cba2r[b] = val;
+            return 0;
         }
         size_t cb_base = kNumPages * kPageSize;
         if (off >= cb_base) {
             unsigned b = static_cast<unsigned>((off - cb_base) / kPageSize);
             size_t r = (off - cb_base) % kPageSize;
             if (b >= kNumBanks) return -1;
+            if (m->bank_raz_wi[b]) return 0;
             switch (r) {
             case 0x000:
                 // Emulate Qualcomm MMU-500 quirk: SCTLR.ASIDPNE (bit 12) reads back 0.
@@ -259,6 +268,7 @@ struct Mmu500Model {
             unsigned b = static_cast<unsigned>((off - cb_base) / kPageSize);
             size_t r = (off - cb_base) % kPageSize;
             if (b >= kNumBanks) return -1;
+            if (m->bank_raz_wi[b]) return 0;
             if (r == 0x020) { m->cb[b].ttbr0 = val; return 0; }
             if (r == 0x028) { m->cb[b].ttbr1 = val; return 0; }
             if (r == 0x620) { m->tlbival_count++; return 0; }
@@ -477,6 +487,60 @@ int main() {
     cleanupDomain(&qupDom);
     cleanupDomain(&snsDom);
     cleanupDomain(&usbDom);
-    printf("PASS: PaganiSmmuCore + ArmSmmu4K ASan/UBSan suite (firmware handoff, masked streams, QUP1 sibling isolation, 8 MiB sensor scatter-gather, USB DMA, TLBSYNC poison, fault IRQs)\n");
+
+    // T8: Real PKX110 / SM8750 Apps SMMU (IDR0=0x4c017e84 -> 132 SMRs, EXIDS=0, 83 CBs),
+    // duplicate exact Fastboot USB SID 0x40 takeover, masked overlap refusal, and RAZ/WI TZ bank skip.
+    {
+        Mmu500Model pkx;
+        pkx.id0 = 0x4c017e84u; // NUMSMRG=132, EXIDS=0, NUMSIDB=15
+        pkx.id1 = 0x60000053u; // 128 global pages, 83 banks
+        pkx.id2 = 0x00005111u; // PTFSv8_4K, 36-bit VA/PA
+        pkx.scr0 = 0x002f0406u;
+        memset(pkx.smr, 0, sizeof(pkx.smr));
+        memset(pkx.s2cr, 0, sizeof(pkx.s2cr));
+        memset(pkx.cb, 0, sizeof(pkx.cb));
+        // Bootloader UFS SID 0x60 -> CB 0, Fastboot duplicate USB SID 0x40 -> CB 5,
+        // masked firmware SMR on 0x120/0x10 -> CB 5, and TZ-protected RAZ/WI bank 1.
+        pkx.smr[0] = 0x80000060u; pkx.s2cr[0] = 0u;
+        pkx.smr[4] = 0x80000040u; pkx.s2cr[4] = 5u;
+        pkx.smr[5] = 0x80000040u; pkx.s2cr[5] = 5u;
+        pkx.smr[6] = 0x80100120u; pkx.s2cr[6] = 5u;
+        pkx.cb[5].sctlr = 0x167u;
+        pkx.bank_raz_wi[1] = true;
+
+        ArmSmmu4KIo pkxIo = { &pkx, kRegBytes, Mmu500Model::rd32, Mmu500Model::rd64,
+                              Mmu500Model::wr32, Mmu500Model::wr64, Mmu500Model::barrier };
+        PaganiSmmuController pkxCtrl{};
+        assert(pagani_smmu_init(&pkxCtrl, &pkxIo, 1, 1, handoff, 1, nullptr, 0) == ArmSmmu4KSuccess);
+        assert(pkxCtrl.num_smrs == 128 && pkxCtrl.num_banks == 83 && pkxCtrl.exids == 0 && pkxCtrl.sid_mask == 0x7fffu);
+
+        HostTablePool pkxPool;
+        ArmSmmu4KTablePages pkxTp = { &pkxPool, HostTablePool::allocate, HostTablePool::find, HostTablePool::overlaps };
+        uint64_t pkxRoot = 0; volatile uint64_t *pkxMap = nullptr;
+        assert(HostTablePool::allocate(&pkxPool, &pkxRoot, &pkxMap) == 0);
+
+        // Must refuse masked firmware SMR overlap.
+        PaganiSmmuStreamSpec maskedHit = { 0x130, 0x0 };
+        PaganiSmmuDomain badDom{};
+        assert(pagani_smmu_domain_create(&pkxCtrl, &badDom, &alloc, &pkxTp, pkxRoot, &maskedHit, 1,
+                                         0x40000000ULL, 0x10000000ULL, 1, 1000) == ArmSmmu4KOverlap);
+
+        // Must skip CB 0 (UFS) and CB 1 (RAZ/WI TZ), take CB 2, consolidate USB slots 4 & 5 into slot 4.
+        PaganiSmmuDomain pkxUsb{};
+        assert(pagani_smmu_domain_create(&pkxCtrl, &pkxUsb, &alloc, &pkxTp, pkxRoot, usbSid, 1,
+                                         0x90000000ULL, 0x60000000ULL, 1, 1000) == ArmSmmu4KSuccess);
+        assert(pkxUsb.bank == 2 && pkxUsb.slots[0] == 4);
+        assert(pkx.smr[4] == 0x80000040u && pkx.s2cr[4] == 2u);
+        assert(pkx.smr[5] == 0u && pkx.smr[0] == 0x80000060u && pkx.s2cr[0] == 0u);
+        assert(pkx.routeStream(0x40) == 2 && pkx.routeStream(0x60) == 0);
+
+        // Once owned, SID 0x40 cannot be taken over again.
+        PaganiSmmuDomain dupUsb{};
+        assert(pagani_smmu_domain_create(&pkxCtrl, &dupUsb, &alloc, &pkxTp, pkxRoot, usbSid, 1,
+                                         0x90000000ULL, 0x60000000ULL, 1, 1000) == ArmSmmu4KOverlap);
+        cleanupDomain(&pkxUsb);
+    }
+
+    printf("PASS: PaganiSmmuCore + ArmSmmu4K ASan/UBSan suite (firmware handoff, masked streams, QUP1 sibling isolation, 8 MiB sensor scatter-gather, USB DMA, TLBSYNC poison, fault IRQs, PKX110 132-SMR/takeover/RAZ-WI)\n");
     return 0;
 }

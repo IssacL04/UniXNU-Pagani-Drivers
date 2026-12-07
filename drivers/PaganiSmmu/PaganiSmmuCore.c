@@ -110,6 +110,11 @@ ArmSmmu4KStatus pagani_smmu_init(
 
     ctrl->exids = (ctrl->id0 >> 8) & 1u;
     ctrl->num_smrs = ctrl->id0 & 0xffu;
+    /* Qualcomm SM8750 SMMU-500 exposes 132 SMRs, where groups >= 128 have
+     * firmware-dependent access semantics; cap to the 128 standard groups
+     * (matching Linux arm-smmu-qcom qcom_smmu_cfg_probe). */
+    if (ctrl->num_smrs > PAGANI_SMMU_MAX_SMRS)
+        ctrl->num_smrs = PAGANI_SMMU_MAX_SMRS;
     ctrl->num_banks = ctrl->id1 & 0xffu;
     ctrl->num_s2_banks = (ctrl->id1 >> 16) & 0xffu;
     ctrl->page_shift = (ctrl->id1 >> 31) ? 16u : 12u;
@@ -259,7 +264,16 @@ ArmSmmu4KStatus pagani_smmu_domain_create(
         }
     }
 
-    /* Rescan live hardware SMRs so an external/firmware stream can never be silently overlapped. */
+    /* Rescan live hardware SMRs so an external/firmware stream can never be silently overlapped.
+     * Exception: unowned, non-handoff exact unmasked bootloader entries (such as Fastboot's
+     * leftover USB SID 0x40) may be cleanly taken over and consolidated once the new context bank
+     * is programmed and verified. */
+    unsigned reuse_slots[PAGANI_SMMU_MAX_STREAMS];
+    for (unsigned i = 0; i < PAGANI_SMMU_MAX_STREAMS; ++i)
+        reuse_slots[i] = PAGANI_SMMU_MAX_SMRS;
+    unsigned dup_slots[PAGANI_SMMU_MAX_SMRS];
+    unsigned dup_count = 0;
+
     for (unsigned slot = 0; slot < ctrl->num_smrs; ++slot) {
         uint32_t smr = 0, s2cr = 0;
         if (ctrl->io->read32(ctrl->io->cookie, SMMU_GR0_SMR(slot), &smr) ||
@@ -271,55 +285,53 @@ ArmSmmu4KStatus pagani_smmu_domain_create(
                 (uint16_t)((smr >> 16) & ctrl->mask_field_max)
             };
             for (unsigned i = 0; i < stream_count; ++i) {
-                if (pagani_smmu_streams_overlap(streams[i], existing, ctrl->sid_mask))
-                    return ArmSmmu4KOverlap;
+                if (pagani_smmu_streams_overlap(streams[i], existing, ctrl->sid_mask)) {
+                    if (ctrl->smr_owned[slot] || existing.mask != 0 || streams[i].mask != 0 ||
+                        existing.sid != streams[i].sid)
+                        return ArmSmmu4KOverlap;
+                    if (reuse_slots[i] == PAGANI_SMMU_MAX_SMRS)
+                        reuse_slots[i] = slot;
+                    else if (dup_count < PAGANI_SMMU_MAX_SMRS)
+                        dup_slots[dup_count++] = slot;
+                }
             }
         }
     }
 
-    /* Select an unused, unreserved context bank. */
-    unsigned chosen_bank = PAGANI_SMMU_MAX_BANKS;
-    for (unsigned b = ctrl->num_s2_banks; b < ctrl->num_banks; ++b) {
-        if (!ctrl->bank_reserved[b] && !ctrl->bank_owned[b]) {
-            uint32_t sctlr = 0;
-            if (ctrl->io->read32(ctrl->io->cookie, bank_cb_offset(ctrl, b) + SMMU_CB_SCTLR, &sctlr))
+    /* Select stream_count SMR slots (reusing exact unowned bootloader slots where present). */
+    unsigned chosen_slots[PAGANI_SMMU_MAX_STREAMS];
+    unsigned next_free = 0;
+    for (unsigned i = 0; i < stream_count; ++i) {
+        if (reuse_slots[i] < ctrl->num_smrs) {
+            chosen_slots[i] = reuse_slots[i];
+            continue;
+        }
+        unsigned picked = PAGANI_SMMU_MAX_SMRS;
+        for (; next_free < ctrl->num_smrs; ++next_free) {
+            unsigned s = next_free;
+            if (ctrl->smr_reserved[s] || ctrl->smr_owned[s] || ctrl->active_smr_valid[s])
+                continue;
+            uint32_t smr = 0, s2cr = 0;
+            if (ctrl->io->read32(ctrl->io->cookie, SMMU_GR0_SMR(s), &smr) ||
+                ctrl->io->read32(ctrl->io->cookie, SMMU_GR0_S2CR(s), &s2cr))
                 return ArmSmmu4KIoError;
-            if (sctlr & 1u) {
-                ctrl->bank_reserved[b] = 1u;
+            if (smr_is_valid(ctrl->exids, smr, s2cr)) {
+                ctrl->smr_reserved[s] = 1u;
+                ctrl->active_smr_valid[s] = 1u;
                 continue;
             }
-            chosen_bank = b;
+            picked = s;
+            next_free = s + 1u;
             break;
         }
+        if (picked >= ctrl->num_smrs)
+            return ArmSmmu4KCapacity;
+        chosen_slots[i] = picked;
     }
-    if (chosen_bank >= ctrl->num_banks)
-        return ArmSmmu4KCapacity;
-
-    /* Select stream_count unused, unreserved SMR slots. */
-    unsigned chosen_slots[PAGANI_SMMU_MAX_STREAMS];
-    unsigned found = 0;
-    for (unsigned s = 0; s < ctrl->num_smrs && found < stream_count; ++s) {
-        if (ctrl->smr_reserved[s] || ctrl->smr_owned[s] || ctrl->active_smr_valid[s])
-            continue;
-        uint32_t smr = 0, s2cr = 0;
-        if (ctrl->io->read32(ctrl->io->cookie, SMMU_GR0_SMR(s), &smr) ||
-            ctrl->io->read32(ctrl->io->cookie, SMMU_GR0_S2CR(s), &s2cr))
-            return ArmSmmu4KIoError;
-        if (smr_is_valid(ctrl->exids, smr, s2cr)) {
-            ctrl->smr_reserved[s] = 1u;
-            ctrl->active_smr_valid[s] = 1u;
-            continue;
-        }
-        chosen_slots[found++] = s;
-    }
-    if (found < stream_count)
-        return ArmSmmu4KCapacity;
 
     memset(domain, 0, sizeof(*domain));
     domain->ctrl = ctrl;
     domain->alloc = *alloc;
-    domain->bank = chosen_bank;
-    domain->asid = chosen_bank + 1u; /* Unique non-zero ASID; safe even with ASIDPNE=0. */
     domain->stream_count = stream_count;
     domain->aperture_base = aperture_base;
     domain->aperture_size = aperture_size;
@@ -342,12 +354,8 @@ ArmSmmu4KStatus pagani_smmu_domain_create(
     if (st != ArmSmmu4KSuccess)
         return st;
 
-    /* Apply optional board ACTLR before enabling the context bank (TZ may RAZ/WI). */
     uint32_t actlr = 0;
-    if (find_matching_actlr(ctrl, streams, stream_count, &actlr)) {
-        (void)ctrl->io->write32(ctrl->io->cookie, bank_cb_offset(ctrl, chosen_bank) + SMMU_CB_ACTLR, actlr);
-        (void)ctrl->io->barrier(ctrl->io->cookie);
-    }
+    int has_actlr = find_matching_actlr(ctrl, streams, stream_count, &actlr);
 
     domain->ctx_cfg.lower = &domain->arena.config;
     domain->ctx_cfg.upper = NULL;
@@ -355,20 +363,71 @@ ArmSmmu4KStatus pagani_smmu_domain_create(
     domain->ctx_cfg.upper_tables = NULL;
     domain->ctx_cfg.id0 = ctrl->id0;
     domain->ctx_cfg.id2 = ctrl->id2;
-    domain->ctx_cfg.asid = domain->asid;
     domain->ctx_cfg.coherent_walk = domain->coherent;
     domain->ctx_cfg.stall_on_fault = 0u;
     domain->ctx_cfg.continue_after_fault = 0u;
     domain->ctx_cfg.ttbr0_switched = 0u;
 
-    ArmSmmu4KProgramResult prog;
-    st = ArmSmmu4KProgramDisabledContext(ctrl->io, chosen_bank, &domain->ctx_cfg, poll_budget, &prog);
-    if (st != ArmSmmu4KSuccess) {
+    /* Select an unused, HLOS-writable context bank; skip RAZ/WI TZ/hypervisor-protected banks. */
+    unsigned chosen_bank = PAGANI_SMMU_MAX_BANKS;
+    ArmSmmu4KStatus last_prog_st = ArmSmmu4KCapacity;
+    for (unsigned b = ctrl->num_s2_banks; b < ctrl->num_banks; ++b) {
+        if (ctrl->bank_reserved[b] || ctrl->bank_owned[b])
+            continue;
+        uint32_t sctlr = 0;
+        if (ctrl->io->read32(ctrl->io->cookie, bank_cb_offset(ctrl, b) + SMMU_CB_SCTLR, &sctlr))
+            return ArmSmmu4KIoError;
+        if (sctlr & 1u) {
+            ctrl->bank_reserved[b] = 1u;
+            continue;
+        }
+
+        if (has_actlr) {
+            (void)ctrl->io->write32(ctrl->io->cookie, bank_cb_offset(ctrl, b) + SMMU_CB_ACTLR, actlr);
+            (void)ctrl->io->barrier(ctrl->io->cookie);
+        }
+
+        domain->bank = b;
+        domain->asid = b + 1u; /* Unique non-zero ASID; safe even with ASIDPNE=0. */
+        domain->ctx_cfg.asid = domain->asid;
+
+        ArmSmmu4KProgramResult prog;
+        st = ArmSmmu4KProgramDisabledContext(ctrl->io, b, &domain->ctx_cfg, poll_budget, &prog);
+        if (st == ArmSmmu4KSuccess) {
+            chosen_bank = b;
+            break;
+        }
         if (prog.must_retain_tables) {
-            ctrl->bank_owned[chosen_bank] = 1u;
+            ctrl->bank_owned[b] = 1u;
             domain->poisoned = 1u;
+            return st;
+        }
+        if (st == ArmSmmu4KStateMismatch || st == ArmSmmu4KBusy) {
+            ctrl->bank_reserved[b] = 1u;
+            last_prog_st = st;
+            continue;
         }
         return st;
+    }
+    if (chosen_bank >= ctrl->num_banks)
+        return last_prog_st;
+
+    /* Detach any duplicate exact bootloader SMRs before activating the consolidated slot. */
+    for (unsigned d = 0; d < dup_count; ++d) {
+        unsigned slot = dup_slots[d];
+        size_t s2cr_off = SMMU_GR0_S2CR(slot);
+        size_t smr_off = SMMU_GR0_SMR(slot);
+        uint32_t rb = 0;
+        if (ctrl->io->write32(ctrl->io->cookie, s2cr_off, S2CR_TYPE_FAULT) ||
+            ctrl->io->barrier(ctrl->io->cookie) ||
+            ctrl->io->write32(ctrl->io->cookie, smr_off, 0u) ||
+            ctrl->io->barrier(ctrl->io->cookie) ||
+            ctrl->io->read32(ctrl->io->cookie, smr_off, &rb) ||
+            smr_is_valid(ctrl->exids, rb, S2CR_TYPE_FAULT)) {
+            return ArmSmmu4KStateMismatch;
+        }
+        ctrl->smr_reserved[slot] = 0u;
+        ctrl->active_smr_valid[slot] = 0u;
     }
 
     /* Reserve bank & slots before publishing SMRs. */

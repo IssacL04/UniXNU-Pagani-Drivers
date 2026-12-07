@@ -330,7 +330,8 @@ bool PaganiAppsSmmu::start(IOService *provider)
     ArmSmmu4KStatus st = pagani_smmu_init(&controller_, &io_, coherent, threeLvl,
                                           handoff, handoffCount, actlr, actlrCount);
     if (st != ArmSmmu4KSuccess) {
-        IOLog("PaganiAppsSmmu: hardware init failed (%d)\n", static_cast<int>(st));
+        IOLog("PaganiAppsSmmu: hardware init failed (%d id0=0x%x id1=0x%x id2=0x%x scr0=0x%x)\n",
+              static_cast<int>(st), controller_.id0, controller_.id1, controller_.id2, controller_.scr0);
         return false;
     }
 
@@ -379,6 +380,12 @@ IOReturn PaganiAppsSmmu::attachDomain(
                 bankIrqRegistered_[bank] = true;
             }
         }
+    }
+    if (st != ArmSmmu4KSuccess) {
+        IOLog("PaganiAppsSmmu: attachDomain failed (st=%d streams=%u sid0=0x%x mask0=0x%x)\n",
+              static_cast<int>(st), streamCount,
+              streamCount ? streams[0].sid : 0u,
+              streamCount ? streams[0].mask : 0u);
     }
     IOLockUnlock(lock_);
     return statusToIOReturn(st);
@@ -600,6 +607,12 @@ bool PaganiSmmuMapper::start(IOService *provider)
 {
     if (!IOMapper::start(provider))
         return false;
+    if (provider) {
+        if (const char *pname = provider->getName())
+            setProperty("pagani-smmu-provider", pname);
+        if (!provider->getProperty("iommu-parent") && !provider->getProperty("AAPL,phandle"))
+            provider->setProperty("iommu-parent", this);
+    }
     registerService();
     return true;
 }
